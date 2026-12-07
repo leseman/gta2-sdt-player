@@ -1,6 +1,6 @@
 [package]
 name = "sdt-player"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2021"
 description = "A small GUI player for GTA2-style SDT/RAW sound banks (FX banks: bil/ste/wil, fstyle, ...)"
 license = "MIT"
@@ -10,6 +10,7 @@ keywords = ["gta2", "sdt", "audio", "egui"]
 
 [dependencies]
 eframe = { version = "0.38", features = ["persistence"] }
+egui_extras = "0.38"
 serde = { version = "1", features = ["derive"] }
 rfd = "0.18"
 rodio = { version = "0.23", default-features = false, features = ["playback"] }

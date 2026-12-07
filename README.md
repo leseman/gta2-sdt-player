@@ -101,10 +101,13 @@ them. A total of ~293 s of audio per district bank.
 * **Loop current** (toggle at Play) — repeat the currently played sound
   effect indefinitely. This repeats the **whole sample**, not just the
   sample's `loop_start` / `loop_end` region. Stop clears it; Pause holds it.
+  Turning off Loop current stops active looping unless Loop all remains on.
 * **Loop all** (toggle) — while browsing, play + repeat each selected sample;
   implies Auto Play; Stop clears the currently playing sample. Whether it
   is checked or Auto Play is checked, selection changes replace the previous
-  sample rather than layering.
+  sample rather than layering. Turning off Loop all stops active looping
+  unless Loop current remains on; turning off the last loop mode clears the
+  active infinite source automatically.
 * **Navigation** — `◀` / `▶` buttons, or `←` / `→` (`↑` / `↓`) keys,
   step through samples (wrapping); navigation respects the current filter
   and current sort order.

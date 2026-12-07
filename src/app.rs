@@ -651,6 +651,14 @@ impl SdtPlayerApp {
 
     // -- Per-frame logic ----------------------------------------------------
 
+    /// If no loop mode remains enabled, don't leave an infinite source
+    /// running; disabling Loop current / Loop all itself clears it.
+    fn stop_active_loop_if_disabled(&mut self) {
+        if self.playing_looped && !(self.loop_current || self.loop_all) {
+            self.stop_and_report();
+        }
+    }
+
     fn check_finished(&mut self, ctx: &egui::Context) {
         if self.state == PlayerState::Playing {
             if self.playing_looped {
@@ -693,8 +701,14 @@ impl SdtPlayerApp {
             Action::Pause => self.pause(),
             Action::Stop => self.stop_and_report(),
             Action::SetAutoPlay(enabled) => self.auto_play = enabled,
-            Action::SetLoopCurrent(enabled) => self.loop_current = enabled,
-            Action::SetLoopAll(enabled) => self.loop_all = enabled,
+            Action::SetLoopCurrent(enabled) => {
+                self.loop_current = enabled;
+                self.stop_active_loop_if_disabled();
+            }
+            Action::SetLoopAll(enabled) => {
+                self.loop_all = enabled;
+                self.stop_active_loop_if_disabled();
+            }
             Action::SetSort(column) => {
                 if self.sort_column == column {
                     self.sort_ascending = !self.sort_ascending;
@@ -850,80 +864,103 @@ impl SdtPlayerApp {
 
         let ids = self.filtered_indices();
         let selected = self.selected;
-
-        // Fixed (locked) header row; only the body scrolls.
-        let spacing = [10.0, 4.0];
-        egui::Grid::new("sample_header_grid")
-            .num_columns(9)
-            .spacing(spacing)
-            .show(ui, |ui| {
-                let current = self.sort_column;
-                let ascending = self.sort_ascending;
-                for column in [
-                    SortColumn::Id,
-                    SortColumn::Name,
-                    SortColumn::Rate,
-                    SortColumn::Size,
-                    SortColumn::Duration,
-                    SortColumn::Encoding,
-                    SortColumn::Loop,
-                    SortColumn::Offset,
-                ] {
-                    let arrow = if current == column {
-                        if ascending {
-                            " ▲"
-                        } else {
-                            " ▼"
-                        }
-                    } else {
-                        ""
-                    };
-                    let label = format!("{}{arrow}", column.label());
-                    if ui
-                        .button(egui::RichText::new(label).strong())
-                        .on_hover_text("Sort; click again to reverse")
-                        .clicked()
-                    {
-                        actions.push(Action::SetSort(column));
-                    }
-                }
-                ui.label(egui::RichText::new("Play").strong());
-                ui.end_row();
-            });
-        ui.separator();
-
         let shown = ids.len();
-        egui::ScrollArea::vertical()
+        let current_sort = self.sort_column;
+        let sort_ascending = self.sort_ascending;
+
+        use egui_extras::{Column, TableBuilder};
+
+        let sortable_columns = [
+            SortColumn::Id,
+            SortColumn::Name,
+            SortColumn::Rate,
+            SortColumn::Size,
+            SortColumn::Duration,
+            SortColumn::Encoding,
+            SortColumn::Loop,
+            SortColumn::Offset,
+        ];
+
+        let table = TableBuilder::new(ui)
+            .id_salt("sample_table")
+            .striped(true)
+            .resizable(true)
+            .vscroll(true)
             .auto_shrink([false, false])
-            .show(ui, |ui| {
-                egui::Grid::new("sample_grid")
-                    .num_columns(9)
-                    .striped(true)
-                    .spacing(spacing)
-                    .show(ui, |ui| {
-                        for idx in ids {
-                            let Some(entry) = bank.entries.get(idx) else {
-                                continue;
-                            };
-                            let name = bank.name(idx).unwrap_or_else(|| format!("Sample {idx}"));
+            .column(Column::auto().at_least(42.0).at_most(64.0))
+            .column(Column::remainder().at_least(170.0).clip(true))
+            .column(Column::auto().at_least(52.0))
+            .column(Column::auto().at_least(58.0))
+            .column(Column::auto().at_least(54.0))
+            .column(Column::auto().at_least(52.0))
+            .column(Column::auto().at_least(78.0))
+            .column(Column::auto().at_least(60.0))
+            .column(Column::auto().at_least(44.0));
 
-                            let encoding = self.encoding_for(idx);
-                            let is_sel = selected == Some(idx);
-                            let is_current = self.current == Some(idx);
-                            let playing_marker = match (is_current, self.state) {
-                                (true, PlayerState::Playing) => "▶ ",
-                                (true, PlayerState::Paused) => "⏸ ",
-                                _ => "",
-                            };
+        table
+            .header(22.0, |mut header| {
+                // Emit header cells; sorting buttons.
+                for column in sortable_columns {
+                    header.col(|ui| {
+                        let arrow = if current_sort == column {
+                            if sort_ascending {
+                                " ▲"
+                            } else {
+                                " ▼"
+                            }
+                        } else {
+                            ""
+                        };
+                        let label = format!("{}{arrow}", column.label());
+                        if ui
+                            .add(
+                                egui::Label::new(egui::RichText::new(label).strong())
+                                    .halign(egui::Align::LEFT)
+                                    .sense(egui::Sense::click()),
+                            )
+                            .on_hover_text("Sort; click again to reverse")
+                            .clicked()
+                        {
+                            actions.push(Action::SetSort(column));
+                        }
+                    });
+                }
+                header.col(|ui| {
+                    ui.label(egui::RichText::new("Play").strong());
+                });
+            })
+            .body(|mut body| {
+                for idx in ids {
+                    let Some(entry) = bank.entries.get(idx) else {
+                        continue;
+                    };
+                    let name = sample_name_in_bank(bank, idx);
 
+                    let encoding = self.encoding_for(idx);
+                    let is_sel = selected == Some(idx);
+                    let is_current = self.current == Some(idx);
+                    let playing_marker = match (is_current, self.state) {
+                        (true, PlayerState::Playing) => "▶ ",
+                        (true, PlayerState::Paused) => "⏸ ",
+                        _ => "",
+                    };
+
+                    body.row(22.0, |mut row| {
+                        row.col(|ui| {
                             if ui.selectable_label(is_sel, idx.to_string()).clicked() {
                                 actions.push(Action::Select(idx));
                             }
+                        });
+                        row.col(|ui| {
                             let name_text = format!("{playing_marker}{name}");
                             if ui.selectable_label(is_sel, name_text).clicked() {
                                 actions.push(Action::Select(idx));
                             }
+                        });
+                        row.col(|ui| {
                             ui.label(format!("{}", entry.sample_rate));
+                        });
+                        row.col(|ui| {
                             let stub = if entry.size == 0 {
                                 " (empty)"
                             } else if entry.size <= 10 {
@@ -932,27 +969,37 @@ impl SdtPlayerApp {
                                 ""
                             };
                             ui.label(format!("{}{stub}", entry.size));
+                        });
+                        row.col(|ui| {
                             ui.label(format!("{:.3}", entry.duration_secs(encoding)));
+                        });
+                        row.col(|ui| {
                             ui.label(encoding.short_label());
+                        });
+                        row.col(|ui| {
                             if entry.has_loop() {
                                 ui.label(format!("{}..{}", entry.loop_start, entry.loop_end))
                                     .on_hover_text("loop start..end, in bytes from sample start");
                             } else {
                                 ui.label("-");
                             }
+                        });
+                        row.col(|ui| {
                             ui.label(format!("{}", entry.offset));
+                        });
+                        row.col(|ui| {
                             if ui.small_button("▶").on_hover_text("Play").clicked() {
                                 actions.push(Action::PlaySample(idx));
                             }
-                            ui.end_row();
-                        }
+                        });
                     });
-
-                if shown == 0 {
-                    ui.add_space(8.0);
-                    ui.label("No samples match the filter.");
                 }
             });
+
+        if shown == 0 {
+            ui.add_space(8.0);
+            ui.label("No samples match the filter.");
+        }
     }
 
     fn details_ui(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
@@ -1478,5 +1525,49 @@ mod tests {
         app.sort_ascending = true;
         app.filter = "1".to_string(); // id/name/rate containing 1
         assert_eq!(ordered(&app), vec![1]);
+    }
+
+    #[test]
+    fn disabling_last_loop_mode_stops_active_loop() {
+        let mut app = test_app(vec![entry(0, 8000, 100, 0, 0, 0)]);
+        app.current = Some(0);
+        app.selected = Some(0);
+        app.state = PlayerState::Playing;
+        app.playing_looped = true;
+        app.loop_current = true;
+        app.loop_all = false;
+
+        app.apply(Action::SetLoopCurrent(false));
+        assert_eq!(app.state, PlayerState::Stopped);
+        assert!(!app.playing_looped);
+        assert!(!app.loop_current);
+    }
+
+    #[test]
+    fn disabling_one_loop_mode_keeps_loop_if_other_remains() {
+        let mut app = test_app(vec![entry(0, 8000, 100, 0, 0, 0)]);
+        app.current = Some(0);
+        app.state = PlayerState::Playing;
+        app.playing_looped = true;
+        app.loop_current = true;
+        app.loop_all = true;
+
+        app.apply(Action::SetLoopCurrent(false));
+        assert_eq!(app.state, PlayerState::Playing);
+        assert!(app.playing_looped);
+        assert!(app.loop_all);
+
+        app.apply(Action::SetLoopAll(false));
+        assert_eq!(app.state, PlayerState::Stopped);
+        assert!(!app.playing_looped);
+    }
+
+    #[test]
+    fn disabling_loop_when_not_looping_does_nothing() {
+        let mut app = test_app(vec![entry(0, 8000, 100, 0, 0, 0)]);
+        app.loop_current = true;
+        app.apply(Action::SetLoopCurrent(false));
+        assert_eq!(app.state, PlayerState::Stopped);
+        assert!(!app.playing_looped);
     }
 }
