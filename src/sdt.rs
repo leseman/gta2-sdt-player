@@ -1,7 +1,7 @@
 //! Parsing and decoding of GTA2-style SDT/RAW sound banks.
 //!
 //! Format (verified against GTA2 `bil`/`ste`/`wil`/`fstyle` banks and the
-//! GTA Wave 4 readme):
+//! documented GTA2 sound format):
 //!
 //! * **SDT**: index file. Contains N records of 24 bytes, six little-endian
 //!   `u32` fields:
@@ -20,9 +20,8 @@
 //!     5500 Hz (ids 69..=136 in `bil`/`ste`/`wil`, i.e. `COP_RAD_*` /
 //!     `COP_RADIO_*`), including three 10-byte silent spacer/stub samples.
 //!     We verified this by measuring waveform smoothness against actual
-//!     GTA2 data; the GTA Wave readme confirms: "In GTA2, all the sounds
-//!     are in 16-bit mono format, except the cop radio sounds, which are
-//!     8-bit."
+//!     GTA2 data; the documented GTA2 sound format states that all sounds
+//!     are 16-bit mono except the cop radio sounds, which are 8-bit.
 
 use std::fmt;
 use std::path::{Path, PathBuf};

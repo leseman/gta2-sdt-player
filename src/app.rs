@@ -6,6 +6,7 @@ use std::time::Duration;
 use eframe::egui;
 
 use crate::audio::AudioOut;
+use crate::export::{self, ExportFormat};
 use crate::sdt::{self, Bank, Encoding, SampleEntry};
 
 /// What's currently going on in the player.
@@ -30,6 +31,31 @@ enum Action {
     Pause,
     Stop,
     SetOverride(usize, Option<Encoding>),
+    Navigate(isize),
+    ExportIndividual,
+    ExportAll,
+    SetExportFormat(ExportFormat),
+}
+
+/// Persisted between runs (eframe storage): last opened bank + view state.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+struct SavedState {
+    last_sdt: Option<PathBuf>,
+    raw_override: Option<PathBuf>,
+    last_dir: Option<PathBuf>,
+    volume: f32,
+}
+
+impl Default for SavedState {
+    fn default() -> Self {
+        Self {
+            last_sdt: None,
+            raw_override: None,
+            last_dir: None,
+            volume: 0.8,
+        }
+    }
 }
 
 pub struct SdtPlayerApp {
@@ -59,10 +85,18 @@ pub struct SdtPlayerApp {
     volume: f32,
 
     last_dir: Option<PathBuf>,
+
+    /// Output format for WAV / MP3 exports.
+    export_format: ExportFormat,
 }
 
 impl SdtPlayerApp {
     pub fn new(cc: &eframe::CreationContext<'_>, initial: Option<PathBuf>) -> Self {
+        let saved: SavedState = cc
+            .storage
+            .and_then(|storage| eframe::get_value(storage, eframe::APP_KEY))
+            .unwrap_or_default();
+
         let mut app = Self {
             egui_ctx: cc.egui_ctx.clone(),
             sdt_path: None,
@@ -77,11 +111,23 @@ impl SdtPlayerApp {
             error: None,
             status: "Open an SDT sound bank to begin.".to_string(),
             filter: String::new(),
-            volume: 0.8,
+            volume: saved.volume.clamp(0.0, 1.0),
             last_dir: None,
+            export_format: ExportFormat::Wav,
         };
+
+        // Precedence: explicitly passed file > last opened file > nothing.
         if let Some(path) = initial {
             app.open_sdt(path);
+        } else if let Some(last_sdt) = saved.last_sdt.filter(|p| p.is_file()) {
+            // Re-open the last bank, restoring any explicit RAW override.
+            let raw_override = saved.raw_override.filter(|p| p.is_file());
+            app.last_dir = saved.last_dir.or_else(|| last_sdt.parent().map(|p| p.to_path_buf()));
+            app.sdt_path = Some(last_sdt);
+            app.raw_override = raw_override;
+            app.load_bank();
+        } else if let Some(dir) = saved.last_dir {
+            app.last_dir = Some(dir);
         }
         app
     }
@@ -267,6 +313,161 @@ impl SdtPlayerApp {
         }
     }
 
+    /// Indices of samples matching the current filter, in display order.
+    fn filtered_indices(&self) -> Vec<usize> {
+        let Some(bank) = &self.bank else {
+            return Vec::new();
+        };
+        let filter_lc = self.filter.trim().to_ascii_lowercase();
+        let mut ids = Vec::new();
+        for entry in &bank.entries {
+            let idx = entry.index;
+            if !filter_lc.is_empty() {
+                let name = bank
+                    .name(idx)
+                    .unwrap_or_else(|| format!("Sample {idx}"));
+                let hay = format!(
+                    "{} {} {}",
+                    idx,
+                    name.to_ascii_lowercase(),
+                    entry.sample_rate
+                );
+                if !hay.contains(&filter_lc) {
+                    continue;
+                }
+            }
+            ids.push(idx);
+        }
+        ids
+    }
+
+    /// Move selection `delta` steps (with wraparound) through visible samples.
+    fn navigate(&mut self, delta: isize) {
+        let ids = self.filtered_indices();
+        if ids.is_empty() {
+            return;
+        }
+        let len = ids.len() as isize;
+        let cur = self.selected.or(self.current).unwrap_or(0);
+        let pos = ids.iter().position(|&i| i == cur);
+        let new_pos = match pos {
+            Some(p) => (p as isize + delta).rem_euclid(len) as usize,
+            None => {
+                if delta < 0 {
+                    (len - 1) as usize
+                } else {
+                    0
+                }
+            }
+        };
+        self.selected = Some(ids[new_pos]);
+    }
+
+    // -- Export -------------------------------------------------------------
+
+    fn export_individual_dialog(&mut self) {
+        let Some(idx) = self.selected.or(self.current) else {
+            self.error = Some("Select a sample to export.".to_string());
+            return;
+        };
+        let in_range = self
+            .bank
+            .as_ref()
+            .map(|b| idx < b.len())
+            .unwrap_or(false);
+        if !in_range {
+            return;
+        }
+
+        let format = self.export_format;
+        let name = self.sample_name(idx);
+        let suggested = format!(
+            "{}.{}",
+            export::sanitize_file_stem(&name),
+            format.extension()
+        );
+
+        let mut dialog = rfd::FileDialog::new()
+            .add_filter(format.label(), &[format.extension()])
+            .set_file_name(suggested);
+        if let Some(dir) = self.preferred_dir() {
+            dialog = dialog.set_directory(dir);
+        }
+
+        if let Some(mut out) = dialog.save_file() {
+            out.set_extension(format.extension());
+            let encoding = self.encoding_for(idx);
+            let rendered = match &self.bank {
+                Some(bank) => export::render_entry(bank, idx, encoding, &out, format),
+                None => return,
+            };
+            match rendered {
+                Ok(path) => {
+                    self.error = None;
+                    self.status = format!(
+                        "Exported sample {idx} ({name}) as {} to {}",
+                        format.label(),
+                        path.display()
+                    );
+                }
+                Err(e) => {
+                    self.error = Some(format!("Export failed for sample {idx} ({name}): {e}"));
+                }
+            }
+        }
+    }
+
+    fn export_all_dialog(&mut self) {
+        if self.bank.is_none() {
+            return;
+        }
+        let format = self.export_format;
+
+        let mut dialog = rfd::FileDialog::new();
+        if let Some(dir) = self.preferred_dir() {
+            dialog = dialog.set_directory(dir);
+        }
+        let Some(out_dir) = dialog.pick_folder() else {
+            return;
+        };
+
+        let report = match &self.bank {
+            Some(bank) => export::render_all(bank, &out_dir, format, |idx| self.encoding_for(idx)),
+            None => return,
+        };
+
+        self.status = report.summary(format, &out_dir);
+        if !report.failed.is_empty() {
+            let shown = report
+                .failed
+                .iter()
+                .take(5)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("; ");
+            self.error = Some(format!(
+                "{} export failure(s): {shown}{}",
+                report.failed.len(),
+                if report.failed.len() > 5 { " …" } else { "" }
+            ));
+        } else if !report.skipped.is_empty() {
+            let shown = report
+                .skipped
+                .iter()
+                .take(5)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("; ");
+            self.error = Some(format!(
+                "{} sample(s) skipped: {shown}{}",
+                report.skipped.len(),
+                if report.skipped.len() > 5 { " …" } else { "" }
+            ));
+        } else {
+            self.error = None;
+        }
+    }
+
     fn start_sample(&mut self, idx: usize) {
         let encoding = self.encoding_for(idx);
         let rate = match &self.bank {
@@ -394,6 +595,10 @@ impl SdtPlayerApp {
                     *slot = enc;
                 }
             }
+            Action::Navigate(delta) => self.navigate(delta),
+            Action::ExportIndividual => self.export_individual_dialog(),
+            Action::ExportAll => self.export_all_dialog(),
+            Action::SetExportFormat(format) => self.export_format = format,
         }
     }
 
@@ -510,7 +715,7 @@ impl SdtPlayerApp {
                         .hint_text("name or id…")
                         .desired_width(240.0),
                 );
-                if ui.small_button("✕").clicked() {
+                if ui.button("Clear").clicked() {
                     self.filter.clear();
                 }
             });
@@ -530,48 +735,42 @@ impl SdtPlayerApp {
             return;
         };
 
-        let filter_lc = self.filter.trim().to_ascii_lowercase();
+        let ids = self.filtered_indices();
         let selected = self.selected;
 
-        let mut shown = 0usize;
+        // Fixed (locked) header row; only the body scrolls.
+        let spacing = [10.0, 4.0];
+        egui::Grid::new("sample_header_grid")
+            .num_columns(9)
+            .spacing(spacing)
+            .show(ui, |ui| {
+                ui.label(egui::RichText::new("ID").strong());
+                ui.label(egui::RichText::new("Name").strong());
+                ui.label(egui::RichText::new("Rate").strong());
+                ui.label(egui::RichText::new("Size").strong());
+                ui.label(egui::RichText::new("Dur").strong());
+                ui.label(egui::RichText::new("Enc").strong());
+                ui.label(egui::RichText::new("Loop").strong());
+                ui.label(egui::RichText::new("Offset").strong());
+                ui.label(egui::RichText::new("Play").strong());
+                ui.end_row();
+            });
+        ui.separator();
+
+        let shown = ids.len();
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 egui::Grid::new("sample_grid")
                     .num_columns(9)
                     .striped(true)
-                    .spacing([10.0, 4.0])
+                    .spacing(spacing)
                     .show(ui, |ui| {
-                        // Header row
-                        ui.label(egui::RichText::new("ID").strong());
-                        ui.label(egui::RichText::new("Name").strong());
-                        ui.label(egui::RichText::new("Rate").strong());
-                        ui.label(egui::RichText::new("Size").strong());
-                        ui.label(egui::RichText::new("Dur").strong());
-                        ui.label(egui::RichText::new("Enc").strong());
-                        ui.label(egui::RichText::new("Loop").strong());
-                        ui.label(egui::RichText::new("Offset").strong());
-                        ui.label("").on_hover_text("Play");
-                        ui.end_row();
-
-                        for entry in &bank.entries {
-                            let idx = entry.index;
+                        for idx in ids {
+                            let Some(entry) = bank.entries.get(idx) else { continue };
                             let name = bank
                                 .name(idx)
                                 .unwrap_or_else(|| format!("Sample {idx}"));
-
-                            if !filter_lc.is_empty() {
-                                let hay = format!(
-                                    "{} {} {}",
-                                    idx,
-                                    name.to_ascii_lowercase(),
-                                    entry.sample_rate
-                                );
-                                if !hay.contains(&filter_lc) {
-                                    continue;
-                                }
-                            }
-                            shown += 1;
 
                             let encoding = self.encoding_for(idx);
                             let is_sel = selected == Some(idx);
@@ -729,23 +928,38 @@ impl SdtPlayerApp {
             let paused = self.state == PlayerState::Paused;
             let have_bank = self.bank.as_ref().map(|b| !b.is_empty()).unwrap_or(false);
 
+            // Sample navigation.
             if ui
-                .add_enabled(
-                    have_bank && !playing,
-                    egui::Button::new("▶ Play"),
-                )
+                .add_enabled(have_bank, egui::Button::new("◀"))
+                .on_hover_text("Previous sample (← / ↑)")
+                .clicked()
+            {
+                actions.push(Action::Navigate(-1));
+            }
+            if ui
+                .add_enabled(have_bank, egui::Button::new("▶"))
+                .on_hover_text("Next sample (→ / ↓)")
+                .clicked()
+            {
+                actions.push(Action::Navigate(1));
+            }
+
+            ui.separator();
+
+            if ui
+                .add_enabled(have_bank && !playing, egui::Button::new("Play"))
                 .clicked()
             {
                 actions.push(Action::Play);
             }
             if ui
-                .add_enabled(playing, egui::Button::new("⏸ Pause"))
+                .add_enabled(playing, egui::Button::new("Pause"))
                 .clicked()
             {
                 actions.push(Action::Pause);
             }
             if ui
-                .add_enabled(playing || paused, egui::Button::new("⏹ Stop"))
+                .add_enabled(playing || paused, egui::Button::new("Stop"))
                 .clicked()
             {
                 actions.push(Action::Stop);
@@ -789,6 +1003,42 @@ impl SdtPlayerApp {
         });
 
         ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            let have_bank = self.bank.as_ref().map(|b| !b.is_empty()).unwrap_or(false);
+            let have_selected = self.selected.or(self.current).is_some();
+            let format = self.export_format;
+
+            ui.label("Export");
+            let mut new_format = format;
+            egui::ComboBox::from_id_salt("export_format")
+                .selected_text(format.label())
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut new_format, ExportFormat::Wav, ExportFormat::Wav.label());
+                    ui.selectable_value(&mut new_format, ExportFormat::Mp3, ExportFormat::Mp3.label());
+                })
+                .response
+                .on_hover_text(format.description());
+            if new_format != format {
+                actions.push(Action::SetExportFormat(new_format));
+            }
+
+            if ui
+                .add_enabled(have_bank && have_selected, egui::Button::new("Export selected…"))
+                .on_hover_text("Render the selected sample to WAV or MP3")
+                .clicked()
+            {
+                actions.push(Action::ExportIndividual);
+            }
+            if ui
+                .add_enabled(have_bank, egui::Button::new("Export all…"))
+                .on_hover_text("Render every sample in the bank to a folder")
+                .clicked()
+            {
+                actions.push(Action::ExportAll);
+            }
+        });
+
+        ui.add_space(4.0);
         let status = self.status.clone();
         if !status.is_empty() {
             ui.label(egui::RichText::new(status).small().weak());
@@ -805,6 +1055,32 @@ impl SdtPlayerApp {
 impl eframe::App for SdtPlayerApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.check_finished(ctx);
+
+        // Arrow-key sample navigation when no text field is focused.
+        if !ctx.egui_wants_keyboard_input() {
+            let (back, fwd) = ctx.input(|i| {
+                (
+                    i.key_pressed(egui::Key::ArrowLeft) || i.key_pressed(egui::Key::ArrowUp),
+                    i.key_pressed(egui::Key::ArrowRight) || i.key_pressed(egui::Key::ArrowDown),
+                )
+            });
+            if back {
+                self.navigate(-1);
+            }
+            if fwd {
+                self.navigate(1);
+            }
+        }
+    }
+
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        let state = SavedState {
+            last_sdt: self.sdt_path.clone(),
+            raw_override: self.raw_override.clone(),
+            last_dir: self.last_dir.clone(),
+            volume: self.volume,
+        };
+        eframe::set_value(storage, eframe::APP_KEY, &state);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {

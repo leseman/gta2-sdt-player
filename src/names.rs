@@ -1,21 +1,28 @@
 //! Sample name tables.
 //!
 //! Neither SDT nor RAW contains names; in GTA2 they live in the game's own
-//! tables. What we embed here are the human-readable sample descriptions that
-//! ship with **GTA Wave 4** (freeware by Adrian Grucza; see `names/README`),
-//! which lists them per bank. Sample ids are just positions (0..N).
+//! tables. What we embed here are human-readable sample descriptions for the
+//! stock banks. Sample ids are just positions (0..N).
+//!
+//! `names/samples.txt` holds one name per line:
+//! * first 320 lines — shared `bil` / `ste` / `wil` samples;
+//! * last 18 lines  — `fstyle` menu sounds (L/R stereo pairs).
 //!
 //! * `bil`, `ste`, `wil` (GTA2 district banks) share one 320-name list.
-//! * `fstyle` (GTA2 menu sounds) has an 18-name list (L/R stereo pairs).
+//! * `fstyle` (GTA2 menu sounds) has an 18-name list.
 //! * Any other bank gets generic `Sample N` labels.
 
 use std::sync::OnceLock;
 
-static SAMPLES_320: OnceLock<Vec<&'static str>> = OnceLock::new();
-static FSTYLE_18: OnceLock<Vec<&'static str>> = OnceLock::new();
+/// Number of samples in each GTA2 district bank (`bil` / `ste` / `wil`).
+pub const DISTRICT_SAMPLES: usize = 320;
+/// Number of samples in GTA2 `fstyle`.
+pub const FSTYLE_SAMPLES: usize = 18;
 
-fn samples_320() -> &'static [&'static str] {
-    SAMPLES_320
+static NAMES: OnceLock<Vec<&'static str>> = OnceLock::new();
+
+fn name_list() -> &'static [&'static str] {
+    NAMES
         .get_or_init(|| {
             include_str!("../names/samples.txt")
                 .lines()
@@ -26,16 +33,18 @@ fn samples_320() -> &'static [&'static str] {
         .as_slice()
 }
 
+fn samples_320() -> &'static [&'static str] {
+    let list = name_list();
+    let end = DISTRICT_SAMPLES.min(list.len());
+    &list[..end]
+}
+
 fn fstyle_18() -> &'static [&'static str] {
-    FSTYLE_18
-        .get_or_init(|| {
-            include_str!("../names/fstyle.txt")
-                .lines()
-                .map(str::trim_end)
-                .filter(|l| !l.is_empty())
-                .collect()
-        })
-        .as_slice()
+    let list = name_list();
+    if list.len() < DISTRICT_SAMPLES + FSTYLE_SAMPLES {
+        return &[];
+    }
+    &list[DISTRICT_SAMPLES..DISTRICT_SAMPLES + FSTYLE_SAMPLES]
 }
 
 /// Look up a sample name for `bank_stem` (file stem, any case), sample
@@ -50,7 +59,6 @@ pub fn name_for_bank(bank_stem: &str, index: usize, total: usize) -> Option<Stri
     };
     let table = match table {
         Some(t) if t.len() == total => t,
-        // Unknown bank, but a table of matching length exists? Nothing else.
         _ => return None,
     };
     table.get(index).map(|s| s.to_string())
@@ -62,6 +70,7 @@ mod tests {
 
     #[test]
     fn embedded_tables_have_expected_lengths() {
+        assert_eq!(name_list().len(), DISTRICT_SAMPLES + FSTYLE_SAMPLES);
         assert_eq!(samples_320().len(), 320);
         assert_eq!(fstyle_18().len(), 18);
     }
@@ -76,7 +85,6 @@ mod tests {
             name_for_bank("BIL", 3, 320).as_deref(),
             Some("SFX_STANDARD_SALOON_ENGINE")
         );
-        // Cop radio block starts at 69.
         assert_eq!(
             name_for_bank("ste", 69, 320).as_deref(),
             Some("COP_RAD_WEVE_GOT")

@@ -10,6 +10,7 @@
 
 mod app;
 mod audio;
+mod export;
 mod names;
 mod sdt;
 

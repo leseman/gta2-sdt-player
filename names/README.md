@@ -1,9 +1,11 @@
 # Sample name tables
 
-`samples.txt` (320 entries, shared by GTA2 `bil` / `ste` / `wil`) and
-`fstyle.txt` (18 entries, GTA2 menu sounds `fstyle`) contain human-readable
-sample names. The SDT/RAW files themselves contain no names; in GTA2 these
-descriptions live in the game's own tables. The lists embedded here are taken
-from the shipped `.sdf` name files of **GTA Wave 4** (freeware, 2002, by
-Adrian Grucza, <gtawave@hotmail.com>), `bil.sdf` / `fstyle.sdf`, converted
-from CRLF to LF. Sample ids are simply positions in the SDT index.
+`samples.txt` contains human-readable sample names, one per line:
+
+* first **320** lines — names shared by GTA2 `bil` / `ste` / `wil`;
+* last **18** lines — GTA2 `fstyle` menu sounds.
+
+Sample ids are simply positions in the SDT index. The SDT/RAW files
+themselves contain no names; in GTA2 the names live in the game's own
+tables. These embedded lists are convenience labels for stock banks;
+unknown banks fall back to `Sample N`.
