@@ -11,7 +11,8 @@ pub struct AudioOut {
 
 impl AudioOut {
     pub fn open() -> Result<Self, String> {
-        let mut sink = open_output_sink().map_err(|e| format!("could not open audio output device: {e}"))?;
+        let mut sink =
+            open_output_sink().map_err(|e| format!("could not open audio output device: {e}"))?;
         sink.log_on_drop(false); // don't print shutdown noise
         let player = rodio::Player::connect_new(sink.mixer());
         Ok(Self {
@@ -21,8 +22,27 @@ impl AudioOut {
     }
 
     /// Replace whatever is queued with `samples` (mono f32, -1.0..=1.0) at
-    /// `sample_rate`, and start playing.
-    pub fn play_mono(&self, samples: Vec<f32>, sample_rate: u32, volume: f32) -> Result<(), String> {
+    /// `sample_rate`, and start playing. Whatever was playing is stopped
+    /// first, which matters when navigating quickly through samples.
+    #[allow(dead_code)] // convenience wrapper; app uses `play_mono_with_loop`
+    pub fn play_mono(
+        &self,
+        samples: Vec<f32>,
+        sample_rate: u32,
+        volume: f32,
+    ) -> Result<(), String> {
+        self.play_mono_with_loop(samples, sample_rate, volume, false)
+    }
+
+    /// Like [`play_mono`](Self::play_mono), but repeat the source forever
+    /// when `looped` is set. Stop / replacement clears the loop.
+    pub fn play_mono_with_loop(
+        &self,
+        samples: Vec<f32>,
+        sample_rate: u32,
+        volume: f32,
+        looped: bool,
+    ) -> Result<(), String> {
         self.player.stop();
         if samples.is_empty() {
             return Ok(());
@@ -30,7 +50,12 @@ impl AudioOut {
         let rate = NonZeroU32::new(sample_rate).ok_or("sample rate is 0")?;
         let channels = NonZeroU16::new(1).unwrap();
         let source = rodio::buffer::SamplesBuffer::new(channels, rate, samples);
-        self.player.append(source);
+        if looped {
+            use rodio::Source;
+            self.player.append(source.repeat_infinite());
+        } else {
+            self.player.append(source);
+        }
         self.player.set_volume(clamp_volume(volume));
         self.player.play();
         Ok(())
@@ -77,11 +102,19 @@ pub fn clamp_volume(volume: f32) -> f32 {
 
 /// Render mono f32 samples to a 16-bit PCM WAV file (used by CLI export +
 /// verification). Samples are clamped to [-1.0, 1.0].
-pub fn write_wav_mono_i16(path: &std::path::Path, sample_rate: u32, samples: &[f32]) -> std::io::Result<()> {
+pub fn write_wav_mono_i16(
+    path: &std::path::Path,
+    sample_rate: u32,
+    samples: &[f32],
+) -> std::io::Result<()> {
     let pcm: Vec<i16> = samples
         .iter()
         .map(|&s| {
-            let s = if s.is_finite() { s.clamp(-1.0, 1.0) } else { 0.0 };
+            let s = if s.is_finite() {
+                s.clamp(-1.0, 1.0)
+            } else {
+                0.0
+            };
             (s * 32767.0).round() as i16
         })
         .collect();
@@ -221,7 +254,6 @@ pub fn open_output_sink() -> Result<rodio::MixerDeviceSink, String> {
         candidates
     }
 
-
     let host = rodio::cpal::default_host();
     let mut errors: Vec<String> = Vec::new();
 
@@ -296,12 +328,40 @@ pub fn open_output_sink() -> Result<rodio::MixerDeviceSink, String> {
         }
         Err(e) => {
             errors.push(format!("rodio open_default_sink: {e:?}"));
-            let shown = errors.iter().take(8).cloned().collect::<Vec<_>>().join("; ");
+            let shown = errors
+                .iter()
+                .take(8)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("; ");
             let total = errors.len();
             Err(format!(
                 "no output configuration would open ({total} attempts). First errors: {shown}. \
                  Last error: {e:?}"
             ))
         }
+    }
+}
+
+#[cfg(test)]
+mod loop_device_tests {
+    use super::*;
+
+    #[test]
+    #[ignore] // requires real output; run with --ignored
+    fn real_device_loop_smoke() {
+        let audio = AudioOut::open().unwrap();
+        let rate = 8000u32;
+        let samples = vec![0.1f32; rate as usize / 100]; // 10 ms
+        audio.play_mono_with_loop(samples, rate, 0.2, true).unwrap();
+        std::thread::sleep(Duration::from_millis(50)); // 5 loops
+        println!("position={:?}", audio.position());
+        assert!(!audio.finished(), "infinite source should not finish");
+        audio.pause();
+        audio.resume();
+        audio.stop();
+        std::thread::sleep(Duration::from_millis(50));
+        println!("after stop len check finished={}", audio.finished());
+        assert!(audio.finished());
     }
 }

@@ -194,7 +194,9 @@ pub fn render_all(
     let mut report = ExportReport::default();
 
     if let Err(e) = std::fs::create_dir_all(out_dir) {
-        report.failed.push(format!("create {}: {e}", out_dir.display()));
+        report
+            .failed
+            .push(format!("create {}: {e}", out_dir.display()));
         return report;
     }
 
@@ -229,9 +231,7 @@ pub fn convert_wav_to_mp3(in_wav: &Path, out_mp3: &Path) -> Result<(), String> {
         .arg("-version")
         .output()
         .map_err(|e| {
-            format!(
-                "MP3 export needs FFmpeg (with libmp3lame) in PATH; could not run ffmpeg: {e}"
-            )
+            format!("MP3 export needs FFmpeg (with libmp3lame) in PATH; could not run ffmpeg: {e}")
         })?;
 
     let output = Command::new("ffmpeg")
@@ -304,8 +304,14 @@ mod tests {
 
     #[test]
     fn sanitizes_file_stems() {
-        assert_eq!(sanitize_file_stem("SFX_NEAR_CAR_NOISE_1"), "SFX_NEAR_CAR_NOISE_1");
-        assert_eq!(sanitize_file_stem("COP RADIO / AREA 1!"), "COP_RADIO_AREA_1");
+        assert_eq!(
+            sanitize_file_stem("SFX_NEAR_CAR_NOISE_1"),
+            "SFX_NEAR_CAR_NOISE_1"
+        );
+        assert_eq!(
+            sanitize_file_stem("COP RADIO / AREA 1!"),
+            "COP_RADIO_AREA_1"
+        );
         assert_eq!(sanitize_file_stem(""), "sample");
         assert_eq!(sanitize_file_stem("..."), "sample");
         assert_eq!(sanitize_file_stem("a  b"), "a_b");

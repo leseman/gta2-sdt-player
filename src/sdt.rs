@@ -117,7 +117,6 @@ impl SampleEntry {
     pub fn has_loop(&self) -> bool {
         self.loop_start != 0 || self.loop_end != 0
     }
-
 }
 
 /// An error while reading or decoding a bank.
@@ -386,20 +385,16 @@ pub fn decode_samples(buf: &[u8], encoding: Encoding) -> Result<Vec<f32>> {
     match encoding {
         Encoding::S16Le => {
             if !buf.len().is_multiple_of(2) {
-                return err(format!(
-                    "odd byte length ({}) for 16-bit sample",
-                    buf.len()
-                ));
+                return err(format!("odd byte length ({}) for 16-bit sample", buf.len()));
             }
             Ok(buf
-                .as_chunks::<2>().0.iter()
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0)
                 .collect())
         }
-        Encoding::U8 => Ok(buf
-            .iter()
-            .map(|&b| (b as f32 - 128.0) / 128.0)
-            .collect()),
+        Encoding::U8 => Ok(buf.iter().map(|&b| (b as f32 - 128.0) / 128.0).collect()),
     }
 }
 
@@ -543,11 +538,8 @@ mod tests {
     // -- Bank-level tests with synthetic files ------------------------------
 
     fn write_tmp(name: &str, bytes: &[u8]) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "sdt-player-test-{}-{}",
-            std::process::id(),
-            name
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("sdt-player-test-{}-{}", std::process::id(), name));
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join(name);
         std::fs::write(&p, bytes).unwrap();

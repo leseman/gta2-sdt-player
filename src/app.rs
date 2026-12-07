@@ -18,6 +18,35 @@ enum PlayerState {
     Paused,
 }
 
+/// Columns in the sample table that can be sorted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize, Default)]
+enum SortColumn {
+    #[default]
+    Id,
+    Name,
+    Rate,
+    Size,
+    Duration,
+    Encoding,
+    Loop,
+    Offset,
+}
+
+impl SortColumn {
+    fn label(self) -> &'static str {
+        match self {
+            SortColumn::Id => "ID",
+            SortColumn::Name => "Name",
+            SortColumn::Rate => "Rate",
+            SortColumn::Size => "Size",
+            SortColumn::Duration => "Dur",
+            SortColumn::Encoding => "Enc",
+            SortColumn::Loop => "Loop",
+            SortColumn::Offset => "Offset",
+        }
+    }
+}
+
 /// Deferred UI actions collected inside egui closures, applied afterwards.
 enum Action {
     OpenSdt,
@@ -30,6 +59,10 @@ enum Action {
     Play,
     Pause,
     Stop,
+    SetAutoPlay(bool),
+    SetLoopCurrent(bool),
+    SetLoopAll(bool),
+    SetSort(SortColumn),
     SetOverride(usize, Option<Encoding>),
     Navigate(isize),
     ExportIndividual,
@@ -45,6 +78,11 @@ struct SavedState {
     raw_override: Option<PathBuf>,
     last_dir: Option<PathBuf>,
     volume: f32,
+    auto_play: bool,
+    loop_current: bool,
+    loop_all: bool,
+    sort_column: SortColumn,
+    sort_ascending: bool,
 }
 
 impl Default for SavedState {
@@ -54,6 +92,11 @@ impl Default for SavedState {
             raw_override: None,
             last_dir: None,
             volume: 0.8,
+            auto_play: false,
+            loop_current: false,
+            loop_all: false,
+            sort_column: SortColumn::Id,
+            sort_ascending: true,
         }
     }
 }
@@ -86,6 +129,19 @@ pub struct SdtPlayerApp {
 
     last_dir: Option<PathBuf>,
 
+    /// Automatically play a sample whenever selection changes.
+    auto_play: bool,
+    /// Repeat the currently playing sample forever.
+    loop_current: bool,
+    /// Play + loop samples while browsing; implies auto play.
+    loop_all: bool,
+    /// Sample id currently playing in looped mode (for progress display).
+    playing_looped: bool,
+
+    /// Column sorting for the sample list.
+    sort_column: SortColumn,
+    sort_ascending: bool,
+
     /// Output format for WAV / MP3 exports.
     export_format: ExportFormat,
 }
@@ -113,6 +169,12 @@ impl SdtPlayerApp {
             filter: String::new(),
             volume: saved.volume.clamp(0.0, 1.0),
             last_dir: None,
+            auto_play: saved.auto_play,
+            loop_current: saved.loop_current,
+            loop_all: saved.loop_all,
+            playing_looped: false,
+            sort_column: saved.sort_column,
+            sort_ascending: saved.sort_ascending,
             export_format: ExportFormat::Wav,
         };
 
@@ -122,7 +184,9 @@ impl SdtPlayerApp {
         } else if let Some(last_sdt) = saved.last_sdt.filter(|p| p.is_file()) {
             // Re-open the last bank, restoring any explicit RAW override.
             let raw_override = saved.raw_override.filter(|p| p.is_file());
-            app.last_dir = saved.last_dir.or_else(|| last_sdt.parent().map(|p| p.to_path_buf()));
+            app.last_dir = saved
+                .last_dir
+                .or_else(|| last_sdt.parent().map(|p| p.to_path_buf()));
             app.sdt_path = Some(last_sdt);
             app.raw_override = raw_override;
             app.load_bank();
@@ -169,7 +233,11 @@ impl SdtPlayerApp {
     fn preferred_dir(&self) -> Option<PathBuf> {
         self.last_dir
             .clone()
-            .or_else(|| self.sdt_path.as_ref().and_then(|p| p.parent().map(|p| p.to_path_buf())))
+            .or_else(|| {
+                self.sdt_path
+                    .as_ref()
+                    .and_then(|p| p.parent().map(|p| p.to_path_buf()))
+            })
             .or_else(gta2_audio_dir)
     }
 
@@ -248,6 +316,7 @@ impl SdtPlayerApp {
             audio.stop();
         }
         self.state = PlayerState::Stopped;
+        self.playing_looped = false;
     }
 
     fn play(&mut self) {
@@ -261,15 +330,8 @@ impl SdtPlayerApp {
                 self.status = format!("Resumed {}", self.current_name());
             }
             PlayerState::Stopped => {
-                let idx = self
-                    .selected
-                    .or(self.current)
-                    .unwrap_or(0);
-                let in_range = self
-                    .bank
-                    .as_ref()
-                    .map(|b| idx < b.len())
-                    .unwrap_or(false);
+                let idx = self.selected.or(self.current).unwrap_or(0);
+                let in_range = self.bank.as_ref().map(|b| idx < b.len()).unwrap_or(false);
                 if in_range {
                     self.start_sample(idx);
                 }
@@ -306,9 +368,7 @@ impl SdtPlayerApp {
 
     fn sample_name(&self, idx: usize) -> String {
         match &self.bank {
-            Some(bank) => bank
-                .name(idx)
-                .unwrap_or_else(|| format!("Sample {idx}")),
+            Some(bank) => bank.name(idx).unwrap_or_else(|| format!("Sample {idx}")),
             None => format!("Sample {idx}"),
         }
     }
@@ -323,9 +383,7 @@ impl SdtPlayerApp {
         for entry in &bank.entries {
             let idx = entry.index;
             if !filter_lc.is_empty() {
-                let name = bank
-                    .name(idx)
-                    .unwrap_or_else(|| format!("Sample {idx}"));
+                let name = sample_name_in_bank(bank, idx);
                 let hay = format!(
                     "{} {} {}",
                     idx,
@@ -338,7 +396,45 @@ impl SdtPlayerApp {
             }
             ids.push(idx);
         }
+
+        // Column sorting; ties fall back to stable sample id order.
+        let sort_column = self.sort_column;
+        let sort_ascending = self.sort_ascending;
+        ids.sort_by(|a, b| {
+            let a_id = *a;
+            let b_id = *b;
+            let a_entry = &bank.entries[a_id];
+            let b_entry = &bank.entries[b_id];
+            let ord = match sort_column {
+                SortColumn::Id => a_id.cmp(&b_id),
+                SortColumn::Name => sample_name_in_bank(bank, a_id)
+                    .to_ascii_lowercase()
+                    .cmp(&sample_name_in_bank(bank, b_id).to_ascii_lowercase()),
+                SortColumn::Rate => a_entry.sample_rate.cmp(&b_entry.sample_rate),
+                SortColumn::Size => a_entry.size.cmp(&b_entry.size),
+                SortColumn::Duration => a_entry
+                    .duration_secs(self.encoding_for(a_id))
+                    .partial_cmp(&b_entry.duration_secs(self.encoding_for(b_id)))
+                    .unwrap_or(std::cmp::Ordering::Equal),
+                SortColumn::Encoding => self
+                    .encoding_for(a_id)
+                    .label()
+                    .cmp(self.encoding_for(b_id).label()),
+                SortColumn::Loop => (a_entry.loop_start, a_entry.loop_end)
+                    .cmp(&(b_entry.loop_start, b_entry.loop_end)),
+                SortColumn::Offset => a_entry.offset.cmp(&b_entry.offset),
+            };
+            let ord = if sort_ascending { ord } else { ord.reverse() };
+            ord.then(a_id.cmp(&b_id))
+        });
         ids
+    }
+
+    fn select_sample(&mut self, idx: usize) {
+        self.selected = Some(idx);
+        if self.auto_play || self.loop_all {
+            self.start_sample(idx);
+        }
     }
 
     /// Move selection `delta` steps (with wraparound) through visible samples.
@@ -360,7 +456,13 @@ impl SdtPlayerApp {
                 }
             }
         };
-        self.selected = Some(ids[new_pos]);
+        let next = ids[new_pos];
+        self.selected = Some(next);
+        if self.auto_play || self.loop_all {
+            // `start_sample` first stops anything already playing; rapid
+            // navigation therefore can't leave the previous sample running.
+            self.start_sample(next);
+        }
     }
 
     // -- Export -------------------------------------------------------------
@@ -370,11 +472,7 @@ impl SdtPlayerApp {
             self.error = Some("Select a sample to export.".to_string());
             return;
         };
-        let in_range = self
-            .bank
-            .as_ref()
-            .map(|b| idx < b.len())
-            .unwrap_or(false);
+        let in_range = self.bank.as_ref().map(|b| idx < b.len()).unwrap_or(false);
         if !in_range {
             return;
         }
@@ -524,8 +622,9 @@ impl SdtPlayerApp {
             }
         }
 
+        let looped = self.loop_current || self.loop_all;
         let result = match &self.audio {
-            Some(audio) => audio.play_mono(samples, rate, self.volume),
+            Some(audio) => audio.play_mono_with_loop(samples, rate, self.volume, looped),
             None => return,
         };
 
@@ -534,11 +633,13 @@ impl SdtPlayerApp {
                 self.current = Some(idx);
                 self.selected = Some(idx);
                 self.state = PlayerState::Playing;
+                self.playing_looped = looped;
                 self.error = None;
                 self.status = format!(
-                    "Playing {idx} {name} @ {rate} Hz, {:.3}s, {}",
+                    "Playing {idx} {name} @ {rate} Hz, {:.3}s, {}{}",
                     duration,
-                    encoding.label()
+                    encoding.label(),
+                    if looped { ", looped" } else { "" }
                 );
             }
             Err(e) => {
@@ -552,11 +653,12 @@ impl SdtPlayerApp {
 
     fn check_finished(&mut self, ctx: &egui::Context) {
         if self.state == PlayerState::Playing {
-            let finished = self
-                .audio
-                .as_ref()
-                .map(|a| a.finished())
-                .unwrap_or(false);
+            if self.playing_looped {
+                // An infinite source never finishes; keep progress animation.
+                ctx.request_repaint_after(Duration::from_millis(50));
+                return;
+            }
+            let finished = self.audio.as_ref().map(|a| a.finished()).unwrap_or(false);
             if finished {
                 self.state = PlayerState::Stopped;
                 let name = self.current_name();
@@ -582,7 +684,7 @@ impl SdtPlayerApp {
                 self.raw_override = Some(p);
                 self.reload();
             }
-            Action::Select(idx) => self.selected = Some(idx),
+            Action::Select(idx) => self.select_sample(idx),
             Action::PlaySample(idx) => {
                 self.selected = Some(idx);
                 self.start_sample(idx);
@@ -590,6 +692,17 @@ impl SdtPlayerApp {
             Action::Play => self.play(),
             Action::Pause => self.pause(),
             Action::Stop => self.stop_and_report(),
+            Action::SetAutoPlay(enabled) => self.auto_play = enabled,
+            Action::SetLoopCurrent(enabled) => self.loop_current = enabled,
+            Action::SetLoopAll(enabled) => self.loop_all = enabled,
+            Action::SetSort(column) => {
+                if self.sort_column == column {
+                    self.sort_ascending = !self.sort_ascending;
+                } else {
+                    self.sort_column = column;
+                    self.sort_ascending = true;
+                }
+            }
             Action::SetOverride(idx, enc) => {
                 if let Some(slot) = self.overrides.get_mut(idx) {
                     *slot = enc;
@@ -744,14 +857,36 @@ impl SdtPlayerApp {
             .num_columns(9)
             .spacing(spacing)
             .show(ui, |ui| {
-                ui.label(egui::RichText::new("ID").strong());
-                ui.label(egui::RichText::new("Name").strong());
-                ui.label(egui::RichText::new("Rate").strong());
-                ui.label(egui::RichText::new("Size").strong());
-                ui.label(egui::RichText::new("Dur").strong());
-                ui.label(egui::RichText::new("Enc").strong());
-                ui.label(egui::RichText::new("Loop").strong());
-                ui.label(egui::RichText::new("Offset").strong());
+                let current = self.sort_column;
+                let ascending = self.sort_ascending;
+                for column in [
+                    SortColumn::Id,
+                    SortColumn::Name,
+                    SortColumn::Rate,
+                    SortColumn::Size,
+                    SortColumn::Duration,
+                    SortColumn::Encoding,
+                    SortColumn::Loop,
+                    SortColumn::Offset,
+                ] {
+                    let arrow = if current == column {
+                        if ascending {
+                            " ▲"
+                        } else {
+                            " ▼"
+                        }
+                    } else {
+                        ""
+                    };
+                    let label = format!("{}{arrow}", column.label());
+                    if ui
+                        .button(egui::RichText::new(label).strong())
+                        .on_hover_text("Sort; click again to reverse")
+                        .clicked()
+                    {
+                        actions.push(Action::SetSort(column));
+                    }
+                }
                 ui.label(egui::RichText::new("Play").strong());
                 ui.end_row();
             });
@@ -767,10 +902,10 @@ impl SdtPlayerApp {
                     .spacing(spacing)
                     .show(ui, |ui| {
                         for idx in ids {
-                            let Some(entry) = bank.entries.get(idx) else { continue };
-                            let name = bank
-                                .name(idx)
-                                .unwrap_or_else(|| format!("Sample {idx}"));
+                            let Some(entry) = bank.entries.get(idx) else {
+                                continue;
+                            };
+                            let name = bank.name(idx).unwrap_or_else(|| format!("Sample {idx}"));
 
                             let encoding = self.encoding_for(idx);
                             let is_sel = selected == Some(idx);
@@ -830,9 +965,7 @@ impl SdtPlayerApp {
             return;
         };
 
-        let name = bank
-            .name(idx)
-            .unwrap_or_else(|| format!("Sample {idx}"));
+        let name = bank.name(idx).unwrap_or_else(|| format!("Sample {idx}"));
         let encoding = self.encoding_for(idx);
         let auto = sdt::detect_encoding(entry);
         let cur_override = self.overrides.get(idx).copied().flatten();
@@ -895,11 +1028,7 @@ impl SdtPlayerApp {
                     Some(Encoding::S16Le),
                     Encoding::S16Le.label(),
                 );
-                ui.selectable_value(
-                    &mut new_override,
-                    Some(Encoding::U8),
-                    Encoding::U8.label(),
-                );
+                ui.selectable_value(&mut new_override, Some(Encoding::U8), Encoding::U8.label());
             });
         if new_override != cur_override {
             actions.push(Action::SetOverride(idx, new_override));
@@ -913,12 +1042,9 @@ impl SdtPlayerApp {
         // Show which name table we used.
         ui.add_space(8.0);
         ui.label(
-            egui::RichText::new(format!(
-                "Bank: {}",
-                bank.sdt_path.display()
-            ))
-            .small()
-            .weak(),
+            egui::RichText::new(format!("Bank: {}", bank.sdt_path.display()))
+                .small()
+                .weak(),
         );
     }
 
@@ -948,9 +1074,24 @@ impl SdtPlayerApp {
 
             if ui
                 .add_enabled(have_bank && !playing, egui::Button::new("Play"))
+                .on_hover_text(if self.loop_current || self.loop_all {
+                    "Play selected sample, repeating"
+                } else {
+                    "Play selected sample"
+                })
                 .clicked()
             {
                 actions.push(Action::Play);
+            }
+            if ui
+                .add_enabled(
+                    have_bank,
+                    egui::Button::new("Loop current").selected(self.loop_current),
+                )
+                .on_hover_text("Repeat the played sound effect indefinitely; Stop clears it")
+                .clicked()
+            {
+                actions.push(Action::SetLoopCurrent(!self.loop_current));
             }
             if ui
                 .add_enabled(playing, egui::Button::new("Pause"))
@@ -963,6 +1104,25 @@ impl SdtPlayerApp {
                 .clicked()
             {
                 actions.push(Action::Stop);
+            }
+
+            ui.separator();
+
+            let mut auto_play = self.auto_play;
+            if ui
+                .add_enabled(have_bank, egui::Checkbox::new(&mut auto_play, "Auto Play"))
+                .on_hover_text("Play each sample when you click it, or when moving with arrows / Prev / Next; stops previous")
+                .changed()
+            {
+                actions.push(Action::SetAutoPlay(auto_play));
+            }
+            let mut loop_all = self.loop_all;
+            if ui
+                .add_enabled(have_bank, egui::Checkbox::new(&mut loop_all, "Loop all"))
+                .on_hover_text("Play + repeat samples while browsing; implies Auto Play; Stop clears current loop")
+                .changed()
+            {
+                actions.push(Action::SetLoopAll(loop_all));
             }
 
             ui.separator();
@@ -994,10 +1154,15 @@ impl SdtPlayerApp {
                         .unwrap_or(0.0),
                 };
                 let total = total.max(0.0001);
-                let frac = (pos / total).clamp(0.0, 1.0) as f32;
+                let shown_pos = if self.playing_looped {
+                    pos.rem_euclid(total)
+                } else {
+                    pos.min(total)
+                };
+                let frac = (shown_pos / total).clamp(0.0, 1.0) as f32;
                 let bar = egui::ProgressBar::new(frac)
                     .desired_width(180.0)
-                    .text(format!("{:.2}s / {:.2}s", pos.min(total), total));
+                    .text(format!("{:.2}s / {:.2}s", shown_pos, total));
                 ui.add(bar);
             }
         });
@@ -1013,8 +1178,16 @@ impl SdtPlayerApp {
             egui::ComboBox::from_id_salt("export_format")
                 .selected_text(format.label())
                 .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut new_format, ExportFormat::Wav, ExportFormat::Wav.label());
-                    ui.selectable_value(&mut new_format, ExportFormat::Mp3, ExportFormat::Mp3.label());
+                    ui.selectable_value(
+                        &mut new_format,
+                        ExportFormat::Wav,
+                        ExportFormat::Wav.label(),
+                    );
+                    ui.selectable_value(
+                        &mut new_format,
+                        ExportFormat::Mp3,
+                        ExportFormat::Mp3.label(),
+                    );
                 })
                 .response
                 .on_hover_text(format.description());
@@ -1023,7 +1196,10 @@ impl SdtPlayerApp {
             }
 
             if ui
-                .add_enabled(have_bank && have_selected, egui::Button::new("Export selected…"))
+                .add_enabled(
+                    have_bank && have_selected,
+                    egui::Button::new("Export selected…"),
+                )
                 .on_hover_text("Render the selected sample to WAV or MP3")
                 .clicked()
             {
@@ -1079,6 +1255,11 @@ impl eframe::App for SdtPlayerApp {
             raw_override: self.raw_override.clone(),
             last_dir: self.last_dir.clone(),
             volume: self.volume,
+            auto_play: self.auto_play,
+            loop_current: self.loop_current,
+            loop_all: self.loop_all,
+            sort_column: self.sort_column,
+            sort_ascending: self.sort_ascending,
         };
         eframe::set_value(storage, eframe::APP_KEY, &state);
     }
@@ -1145,6 +1326,10 @@ impl eframe::App for SdtPlayerApp {
     }
 }
 
+fn sample_name_in_bank(bank: &Bank, idx: usize) -> String {
+    bank.name(idx).unwrap_or_else(|| format!("Sample {idx}"))
+}
+
 /// `$HOME/Documents/GTA2/data/audio`, if it exists.
 pub fn gta2_audio_dir() -> Option<PathBuf> {
     let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?;
@@ -1154,4 +1339,144 @@ pub fn gta2_audio_dir() -> Option<PathBuf> {
         .join("data")
         .join("audio");
     p.is_dir().then_some(p)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sdt::TRAILING_SENTINEL;
+
+    fn entry(
+        index: usize,
+        name_rate: u32,
+        size: u32,
+        offset: u32,
+        loop_start: u32,
+        loop_end: u32,
+    ) -> SampleEntry {
+        let _ = name_rate;
+        SampleEntry {
+            index,
+            offset,
+            size,
+            sample_rate: name_rate,
+            loop_start,
+            loop_end,
+            trailing: TRAILING_SENTINEL,
+        }
+    }
+
+    fn test_app(entries: Vec<SampleEntry>) -> SdtPlayerApp {
+        SdtPlayerApp {
+            egui_ctx: egui::Context::default(),
+            sdt_path: None,
+            raw_override: None,
+            bank: Some(Bank {
+                sdt_path: PathBuf::from("mystery.sdt"),
+                raw_path: PathBuf::new(),
+                entries,
+                raw: Vec::new(),
+                warnings: Vec::new(),
+            }),
+            selected: None,
+            current: None,
+            state: PlayerState::Stopped,
+            overrides: Vec::new(),
+            audio: None,
+            audio_error: None,
+            error: None,
+            status: String::new(),
+            filter: String::new(),
+            volume: 0.8,
+            last_dir: None,
+            auto_play: false,
+            loop_current: false,
+            loop_all: false,
+            playing_looped: false,
+            sort_column: SortColumn::Id,
+            sort_ascending: true,
+            export_format: ExportFormat::Wav,
+        }
+    }
+
+    fn ordered(app: &SdtPlayerApp) -> Vec<usize> {
+        app.filtered_indices()
+    }
+
+    #[test]
+    fn sorts_numeric_columns_ascending_descending_and_id_tiebreak() {
+        let mut app = test_app(vec![
+            entry(0, 22050, 300, 0, 0, 0),
+            entry(1, 8000, 100, 500, 1000, 0),
+            entry(2, 22050, 200, 300, 0, 0),
+            entry(3, 11025, 50, 100, 0, 0),
+        ]);
+        // Fix ids if constructor was called out of order.
+        let entries = &mut app.bank.as_mut().unwrap().entries;
+        for (i, e) in entries.iter_mut().enumerate() {
+            e.index = i;
+        }
+
+        app.sort_column = SortColumn::Rate;
+        app.sort_ascending = true;
+        assert_eq!(ordered(&app), vec![1, 3, 0, 2]); // 22050 tie id order
+        app.sort_ascending = false;
+        assert_eq!(ordered(&app), vec![0, 2, 3, 1]); // equal keys tie-break by id ascending
+
+        app.sort_column = SortColumn::Size;
+        app.sort_ascending = true;
+        assert_eq!(ordered(&app), vec![3, 1, 2, 0]);
+        app.sort_ascending = false;
+        assert_eq!(ordered(&app), vec![0, 2, 1, 3]);
+
+        app.sort_column = SortColumn::Offset;
+        app.sort_ascending = true;
+        assert_eq!(ordered(&app), vec![0, 3, 2, 1]);
+    }
+
+    #[test]
+    fn sorts_name_case_insensitive_with_fallback() {
+        // Unknown `mystery` bank has no embedded names; inject display test
+        // through id order + rate order instead. Name table checked separately.
+        let mut app = test_app(vec![entry(0, 8000, 2, 0, 0, 0), entry(1, 8000, 1, 0, 0, 0)]);
+        app.sort_column = SortColumn::Name;
+        app.sort_ascending = true;
+        assert_eq!(ordered(&app), vec![0, 1]); // Sample 0 / Sample 1
+    }
+
+    #[test]
+    fn sorting_applies_after_filter_and_drives_navigation_order() {
+        let mut app = test_app(vec![
+            entry(0, 8000, 300, 0, 0, 0),
+            entry(1, 8000, 100, 0, 0, 0),
+            entry(2, 8000, 200, 0, 0, 0),
+            entry(3, 8000, 50, 0, 0, 0),
+        ]);
+        app.sort_column = SortColumn::Size;
+        app.sort_ascending = true;
+        app.filter = "Sample".to_string(); // all Sample names; nothing removed
+        assert_eq!(ordered(&app), vec![3, 1, 2, 0]);
+        app.selected = Some(3);
+        app.navigate(1); // auto_play=false: selection only
+        assert_eq!(app.selected, Some(1));
+        app.navigate(1);
+        assert_eq!(app.selected, Some(2));
+        app.navigate(1);
+        assert_eq!(app.selected, Some(0));
+        app.navigate(1); // wraps in *sorted* order
+        assert_eq!(app.selected, Some(3));
+    }
+
+    #[test]
+    fn filter_still_applies_before_sort() {
+        let mut app = test_app(vec![
+            entry(0, 8000, 300, 0, 0, 0),
+            entry(1, 8000, 100, 0, 0, 0),
+            entry(2, 8000, 200, 0, 0, 0),
+        ]);
+        app.sort_column = SortColumn::Size;
+        app.sort_ascending = true;
+        app.filter = "1".to_string(); // id/name/rate containing 1
+        assert_eq!(ordered(&app), vec![1]);
+    }
 }

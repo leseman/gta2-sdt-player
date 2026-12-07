@@ -60,10 +60,7 @@ fn main() -> eframe::Result {
         }
     }
 
-    let initial = args
-        .iter()
-        .find(|a| !a.starts_with('-'))
-        .map(PathBuf::from);
+    let initial = args.iter().find(|a| !a.starts_with('-')).map(PathBuf::from);
 
     run_gui(initial)
 }
@@ -113,7 +110,11 @@ fn cli_list(path: &Path) -> eframe::Result {
     match Bank::load(path, None) {
         Ok(bank) => {
             println!("file : {}", bank.sdt_path.display());
-            println!("raw  : {} ({} bytes)", bank.raw_path.display(), bank.raw.len());
+            println!(
+                "raw  : {} ({} bytes)",
+                bank.raw_path.display(),
+                bank.raw.len()
+            );
             println!(
                 "size : {} samples; {} bytes accounted; packed_tight={}",
                 bank.len(),

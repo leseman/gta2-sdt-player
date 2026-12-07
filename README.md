@@ -92,17 +92,38 @@ them. A total of ~293 s of audio per district bank.
   Pause. If Play is pressed after Stop/Finish, the current/selected sample
   restarts.
 * **Pause** — pause, keeping position. Play resumes.
-* **Stop** — stop and reset. Play restarts the sample from the start.
+* **Stop** — stop and reset; clears any active loop. Play restarts the
+  sample from the start.
+* **Auto Play** (toggle) — play a sample when it is clicked, or when moving
+  with `◀` / `▶`, keyboard arrows, Prev/Next, etc. If selection changes
+  quickly, anything already playing is **stopped first**; rapid navigation
+  doesn't stack or overlap samples.
+* **Loop current** (toggle at Play) — repeat the currently played sound
+  effect indefinitely. This repeats the **whole sample**, not just the
+  sample's `loop_start` / `loop_end` region. Stop clears it; Pause holds it.
+* **Loop all** (toggle) — while browsing, play + repeat each selected sample;
+  implies Auto Play; Stop clears the currently playing sample. Whether it
+  is checked or Auto Play is checked, selection changes replace the previous
+  sample rather than layering.
 * **Navigation** — `◀` / `▶` buttons, or `←` / `→` (`↑` / `↓`) keys,
-  step through samples (wrapping); navigation respects the current filter.
-* **Volume** slider; transport progress.
+  step through samples (wrapping); navigation respects the current filter
+  and current sort order.
+* **Volume** slider; transport progress (cyclic progress while looped).
 * **Filter** box; **Clear** button next to it resets the filter.
+* **Column sorting** — click any sample-table header to sort ascending;
+  click again to reverse. Sortable: id, name, rate, byte size, duration,
+  encoding, loop points, offset. Ties break by sample id. Sorting applies
+  after filtering and affects navigation order; the header stays locked
+  while the body scrolls.
 * **Locked header**: the sample table's header row stays put while the body
   scrolls. Per-sample encoding override in the details pane.
 * Columns: id, name, rate, byte size, duration, encoding, loop points,
   offset, play; plus `(stub)` / `(empty)` markers. Sample ids, name, rate,
   byte size, duration, encoding, loop points, offset, and (for stock banks)
   human-readable names.
+
+Auto Play / Loop current / Loop all + sort direction + sort column are
+remembered between runs along with the other persisted view state.
 
 ### Export
 
@@ -124,9 +145,10 @@ them. A total of ~293 s of audio per district bank.
 ### Persistence
 
 Remembers (via eframe storage) the **last opened SDT file**, explicit RAW
-override, last used folder, and volume. On startup, a file passed on the
-command line wins; otherwise the last opened bank is reopened if it still
-exists. Save/restore happens through eframe's `save`. 
+override, last used folder, volume, Auto Play, Loop current, Loop all, sort
+column + direction. On startup, a file passed on the command line wins;
+otherwise the last opened bank is reopened if it still exists. Save/restore
+happens through eframe's `save`. 
 
 ## Playback output details
 
