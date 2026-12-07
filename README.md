@@ -14,6 +14,20 @@ cargo run --release
 cargo run --release -- "Documents/GTA2/data/audio/bil.sdt"
 ```
 
+## macOS app
+
+```bash
+./scripts/build-macos-app.sh
+```
+
+Builds the release binary, leaves a plain `sdt-player` CLI binary in the
+repository root, and assembles a double-clickable **`SDT Player.app`** in
+the project folder (ad-hoc signed; no Apple Developer account needed).
+Inside the app use **Open SDT…**, or drag an `.sdt` (or `.raw`) file onto
+the window. A prebuilt copy of the binary at `target/release/sdt-player`
+is also produced by `cargo build --release`. Both `sdt-player` /
+`SDT Player.app` artifacts are git-ignored.
+
 ## GTA2 sound banks
 
 In GTA2, sound effects are *not* WAV files. The `data/audio/` folder holds

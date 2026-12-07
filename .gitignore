@@ -1,3 +1,7 @@
 /target
 
+# Locally built app artifacts (see scripts/build-macos-app.sh)
+/sdt-player
+/SDT Player.app/
+
 .DS_Store

@@ -11,8 +11,7 @@ pub struct AudioOut {
 
 impl AudioOut {
     pub fn open() -> Result<Self, String> {
-        let mut sink = rodio::DeviceSinkBuilder::open_default_sink()
-            .map_err(|e| format!("could not open audio output device: {e}"))?;
+        let mut sink = open_output_sink().map_err(|e| format!("could not open audio output device: {e}"))?;
         sink.log_on_drop(false); // don't print shutdown noise
         let player = rodio::Player::connect_new(sink.mixer());
         Ok(Self {
@@ -158,5 +157,151 @@ mod device_tests {
         std::thread::sleep(Duration::from_millis(300));
         println!("finished={}", audio.finished());
         assert!(audio.finished());
+    }
+}
+
+/// Open a rodio output sink robustly.
+///
+/// rodio's [`rodio::DeviceSinkBuilder::open_default_sink`] pins
+/// `buffer_size = Fixed(~50ms)`, which some outputs (e.g. Bluetooth) reject
+/// ("Buffer size N not in supported range min..=max"); its fallbacks reuse
+/// that buffer size. We retry explicitly with `BufferSize::Default`, several
+/// `Fixed` sizes clamped to the device's supported range, other supported
+/// stream configs, and other output devices, before falling back to rodio's
+/// `open_default_sink`. All errors are preserved.
+pub fn open_output_sink() -> Result<rodio::MixerDeviceSink, String> {
+    use rodio::cpal::traits::HostTrait;
+    use rodio::cpal::{BufferSize, SupportedBufferSize};
+    use rodio::DeviceTrait;
+
+    fn try_open(
+        device: &rodio::Device,
+        buffer_size: BufferSize,
+        supported: Option<&rodio::SupportedStreamConfig>,
+    ) -> Result<rodio::MixerDeviceSink, String> {
+        let mut builder =
+            rodio::DeviceSinkBuilder::from_device(device.clone()).map_err(|e| format!("{e:?}"))?;
+        if let Some(sc) = supported {
+            builder = builder.with_supported_config(sc);
+        }
+        let sink = builder
+            .with_buffer_size(buffer_size)
+            .open_stream()
+            .map_err(|e| format!("{e:?}"))?;
+        Ok(sink)
+    }
+
+    fn buffer_size_candidates(device: &rodio::Device) -> Vec<BufferSize> {
+        let mut candidates = vec![BufferSize::Default];
+        // Supported range of frames per buffer, if the platform reports it.
+        let range = device
+            .default_output_config()
+            .ok()
+            .and_then(|cfg| match *cfg.buffer_size() {
+                SupportedBufferSize::Range { min, max } => Some((min, max)),
+                SupportedBufferSize::Unknown => None,
+            });
+        let mut fixed_targets = vec![512u32, 256, 1024, 128, 64];
+        if let Some((min, max)) = range {
+            if min > 0 && max >= min {
+                fixed_targets = fixed_targets
+                    .into_iter()
+                    .map(|t| t.clamp(min, max))
+                    .collect();
+            }
+        }
+        for target in fixed_targets {
+            if target > 0 {
+                let bs = BufferSize::Fixed(target);
+                if !candidates.contains(&bs) {
+                    candidates.push(bs);
+                }
+            }
+        }
+        candidates
+    }
+
+
+    let host = rodio::cpal::default_host();
+    let mut errors: Vec<String> = Vec::new();
+
+    // --- Default output device -------------------------------------------
+    if let Some(device) = host.default_output_device() {
+        for buf in buffer_size_candidates(&device) {
+            match try_open(&device, buf, None) {
+                Ok(mut sink) => {
+                    sink.log_on_drop(false);
+                    return Ok(sink);
+                }
+                Err(e) => errors.push(format!("default buffer {buf:?}: {e}")),
+            }
+        }
+        // Try other supported stream configs with OS-chosen buffer size.
+        match rodio::stream::supported_output_configs(&device) {
+            Ok(configs) => {
+                for sc in configs {
+                    match try_open(&device, BufferSize::Default, Some(&sc)) {
+                        Ok(mut sink) => {
+                            sink.log_on_drop(false);
+                            return Ok(sink);
+                        }
+                        Err(e) => errors.push(format!("default supported-config {sc:?}: {e}")),
+                    }
+                }
+            }
+            Err(e) => errors.push(format!("default listing supported configs: {e:?}")),
+        }
+    } else {
+        errors.push("no default output device".to_string());
+    }
+
+    // --- Any other output device ------------------------------------------
+    if let Ok(devices) = host.output_devices() {
+        for device in devices {
+            // BufferSize::Default first; then a clamped 512 if possible.
+            match try_open(&device, BufferSize::Default, None) {
+                Ok(mut sink) => {
+                    sink.log_on_drop(false);
+                    return Ok(sink);
+                }
+                Err(e) => errors.push(format!("other device buffer Default: {e}")),
+            }
+            match try_open(&device, BufferSize::Fixed(512), None) {
+                Ok(mut sink) => {
+                    sink.log_on_drop(false);
+                    return Ok(sink);
+                }
+                Err(e) => errors.push(format!("other device buffer Fixed(512): {e}")),
+            }
+            if let Ok(configs) = rodio::stream::supported_output_configs(&device) {
+                // Only try a bounded number of configs per device.
+                for sc in configs.take(8) {
+                    match try_open(&device, BufferSize::Default, Some(&sc)) {
+                        Ok(mut sink) => {
+                            sink.log_on_drop(false);
+                            return Ok(sink);
+                        }
+                        Err(e) => errors.push(format!("other device supported-config: {e}")),
+                    }
+                }
+            }
+        }
+    }
+
+    // --- Last resort: rodio's own opening logic ---------------------------
+    match rodio::DeviceSinkBuilder::open_default_sink() {
+        Ok(mut sink) => {
+            sink.log_on_drop(false);
+            Ok(sink)
+        }
+        Err(e) => {
+            errors.push(format!("rodio open_default_sink: {e:?}"));
+            let shown = errors.iter().take(8).cloned().collect::<Vec<_>>().join("; ");
+            let total = errors.len();
+            Err(format!(
+                "no output configuration would open ({total} attempts). First errors: {shown}. \
+                 Last error: {e:?}"
+            ))
+        }
     }
 }
