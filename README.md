@@ -154,9 +154,9 @@ versa. The streams are listed in the same sample table as bank samples
 (one stream per row; id, name, rate, byte size, duration, XA-ADPCM,
 offset, play; filter + navigation + details pane + transport work the
 same); press a row's **▶** or **Play**. In the bottom **Export** pane,
-pick **WAV / MP3** + a stream, then **Export selected…** (one stream)
-or **Export all…** (every stream to a folder); output stereo at 44.1
-kHz; naming `{stem}_xa_stream{N}.{wav|mp3}`. **Bridge sector gaps
+pick **WAV / MP3** + which stream in the list, then
+**Export selected…** (one stream) or **Export all…** (every stream to
+a folder); output stereo at 44.1 kHz; naming `{stem}_xa_stream{N}.{wav|mp3}`. **Bridge sector gaps
 (crossfade)** in the details pane (when applicable). **Play / Pause /
 Stop**, volume, **Loop current / Loop all**, progress, Prev / Next, and
 keyboard arrows work as for samples.

@@ -81,6 +81,8 @@ enum Action {
 struct SavedState {
     last_sdt: Option<PathBuf>,
     last_dir: Option<PathBuf>,
+    /// Folder last used for WAV/MP3/XA exports (reopened next time).
+    last_export_dir: Option<PathBuf>,
     volume: f32,
     auto_play: bool,
     loop_current: bool,
@@ -94,6 +96,7 @@ impl Default for SavedState {
         Self {
             last_sdt: None,
             last_dir: None,
+            last_export_dir: None,
             volume: 0.8,
             auto_play: false,
             loop_current: false,
@@ -137,6 +140,8 @@ pub struct SdtPlayerApp {
     volume: f32,
 
     last_dir: Option<PathBuf>,
+    /// Folder last used for exports; remembered between runs.
+    last_export_dir: Option<PathBuf>,
 
     /// Automatically play a sample whenever selection changes.
     auto_play: bool,
@@ -180,6 +185,7 @@ impl SdtPlayerApp {
             filter: String::new(),
             volume: saved.volume.clamp(0.0, 1.0),
             last_dir: None,
+            last_export_dir: saved.last_export_dir,
             auto_play: saved.auto_play,
             loop_current: saved.loop_current,
             loop_all: saved.loop_all,
@@ -293,6 +299,21 @@ impl SdtPlayerApp {
                     .and_then(|p| p.parent().map(|p| p.to_path_buf()))
             })
             .or_else(gta2_audio_dir)
+    }
+
+    /// Folder to open export dialogs in: last export folder if known,
+    /// else the normal `preferred_dir`.
+    fn preferred_export_dir(&self) -> Option<PathBuf> {
+        self.last_export_dir
+            .clone()
+            .or_else(|| self.preferred_dir())
+    }
+
+    /// Remember `out`'s parent folder as the last export folder.
+    fn remember_export_dir(&mut self, out: &std::path::Path) {
+        if let Some(parent) = out.parent() {
+            self.last_export_dir = Some(parent.to_path_buf());
+        }
     }
 
     fn reload(&mut self) {
@@ -582,7 +603,7 @@ impl SdtPlayerApp {
         let mut dialog = rfd::FileDialog::new()
             .add_filter(format.label(), &[format.extension()])
             .set_file_name(suggested);
-        if let Some(dir) = self.preferred_dir() {
+        if let Some(dir) = self.preferred_export_dir() {
             dialog = dialog.set_directory(dir);
         }
 
@@ -596,6 +617,7 @@ impl SdtPlayerApp {
             match rendered {
                 Ok(path) => {
                     self.error = None;
+                    self.remember_export_dir(&path);
                     self.status = format!(
                         "Exported sample {idx} ({name}) as {} to {}",
                         format.label(),
@@ -616,7 +638,7 @@ impl SdtPlayerApp {
         let format = self.export_format;
 
         let mut dialog = rfd::FileDialog::new();
-        if let Some(dir) = self.preferred_dir() {
+        if let Some(dir) = self.preferred_export_dir() {
             dialog = dialog.set_directory(dir);
         }
         let Some(out_dir) = dialog.pick_folder() else {
@@ -628,6 +650,7 @@ impl SdtPlayerApp {
             None => return,
         };
 
+        self.last_export_dir = Some(out_dir.clone());
         self.status = report.summary(format, &out_dir);
         if !report.failed.is_empty() {
             let shown = report
@@ -843,7 +866,7 @@ impl SdtPlayerApp {
         let mut dialog = rfd::FileDialog::new()
             .add_filter(format.label(), &[format.extension()])
             .set_file_name(suggested);
-        if let Some(dir) = self.preferred_dir() {
+        if let Some(dir) = self.preferred_export_dir() {
             dialog = dialog.set_directory(dir);
         }
         let Some(mut out) = dialog.save_file() else {
@@ -854,6 +877,7 @@ impl SdtPlayerApp {
         match render_xa_export(xa, stream, &out, format) {
             Ok(()) => {
                 self.error = None;
+                self.remember_export_dir(&out);
                 self.status = format!(
                     "Exported XA stream {stream} as {} to {}",
                     format.label(),
@@ -872,7 +896,7 @@ impl SdtPlayerApp {
         let format = self.export_format;
 
         let mut dialog = rfd::FileDialog::new();
-        if let Some(dir) = self.preferred_dir() {
+        if let Some(dir) = self.preferred_export_dir() {
             dialog = dialog.set_directory(dir);
         }
         let Some(out_dir) = dialog.pick_folder() else {
@@ -880,6 +904,7 @@ impl SdtPlayerApp {
         };
 
         let report = render_xa_all(xa, &out_dir, format);
+        self.last_export_dir = Some(out_dir.clone());
         self.status = report.summary(format, &out_dir);
         if !report.failed.is_empty() {
             let shown = report
@@ -1812,20 +1837,10 @@ impl SdtPlayerApp {
                     actions.push(Action::ExportAll);
                 }
             } else if have_xa {
-                // PS1 CD-XA stream export; stream picked here + in the list.
+                // PS1 CD-XA stream export; the stream is picked in the list
+                // + details pane. Format (WAV/MP3) shared with bank export.
                 let count = self.xa.as_ref().map(|x| x.channel_count()).unwrap_or(1);
-                let max_pick = count.saturating_sub(1);
-                let mut pick = self.xa_export_stream.min(max_pick);
-                egui::ComboBox::from_id_salt("xa_export_stream_bottom")
-                    .selected_text(format!("Stream {pick}"))
-                    .show_ui(ui, |ui| {
-                        for ch in 0..count {
-                            ui.selectable_value(&mut pick, ch, format!("Stream {ch}"));
-                        }
-                    });
-                if pick != self.xa_export_stream {
-                    actions.push(Action::SetXaExportStream(pick));
-                }
+                let pick = self.xa_export_stream.min(count.saturating_sub(1));
                 if ui
                     .button("Export selected…")
                     .on_hover_text("Render the selected stream to WAV or MP3")
@@ -1882,6 +1897,7 @@ impl eframe::App for SdtPlayerApp {
         let state = SavedState {
             last_sdt: self.sdt_path.clone(),
             last_dir: self.last_dir.clone(),
+            last_export_dir: self.last_export_dir.clone(),
             volume: self.volume,
             auto_play: self.auto_play,
             loop_current: self.loop_current,
@@ -2107,6 +2123,7 @@ mod tests {
             filter: String::new(),
             volume: 0.8,
             last_dir: None,
+            last_export_dir: None,
             auto_play: false,
             loop_current: false,
             loop_all: false,
@@ -2290,5 +2307,22 @@ mod tests {
         assert_eq!(report.written.len(), xa.channel_count());
         let first = out_dir.join("bil_xa_stream000.wav");
         assert!(first.exists(), "first stream exists: {first:?}");
+    }
+
+    #[test]
+    fn preferred_export_dir_remembers_last_export_folder() {
+        let mut app = test_app(vec![entry(0, 8000, 4, 0, 0, 0)]);
+        let src = PathBuf::from("/tmp/source");
+        let dst = PathBuf::from("/tmp/Downloads");
+        app.last_dir = Some(src.clone());
+        // falls back to preferred_dir when no export yet
+        assert_eq!(app.preferred_export_dir(), Some(src));
+        // remembers last export folder once set
+        app.last_export_dir = Some(dst.clone());
+        assert_eq!(app.preferred_export_dir(), Some(dst.clone()));
+        // remember_export_dir records the output's parent
+        let mut app2 = test_app(vec![entry(0, 8000, 4, 0, 0, 0)]);
+        app2.remember_export_dir(&dst.join("clip.wav"));
+        assert_eq!(app2.last_export_dir, Some(dst));
     }
 }

@@ -27,7 +27,27 @@ pub fn app_icon() -> IconData {
     if let Some(icon) = find_and_load_icon() {
         return icon;
     }
+    if let Some(icon) = embedded_icon() {
+        return icon;
+    }
     generated_icon()
+}
+
+/// Icon embedded at build time (`src/icon.png` in the repository); used if
+/// no image can be found at runtime.
+fn embedded_icon() -> Option<IconData> {
+    let bytes = include_bytes!("icon.png");
+    let img = image::load_from_memory_with_format(bytes, image::ImageFormat::Png).ok()?;
+    let rgba = img.to_rgba8();
+    let (w, h) = (rgba.width(), rgba.height());
+    if w == 0 || h == 0 {
+        return None;
+    }
+    Some(IconData {
+        rgba: rgba.into_raw(),
+        width: w,
+        height: h,
+    })
 }
 
 /// Directory list to scan for icons, in preference order.
@@ -221,14 +241,22 @@ mod tests {
 
     #[test]
     fn loads_decodable_png_image() {
-        let scratch = "/private/var/folders/df/tdjz_h7n009fx6_92j5hb8mm0000gp/T/opencode/ps1check/test_icon.png";
-        if !std::path::Path::new(scratch).exists() {
-            return;
-        }
-        let icon = load_image(std::path::Path::new(scratch)).expect("decode png");
+        let tmp = std::env::temp_dir().join(format!("icon-png-test-{}.png", std::process::id()));
+        image::RgbaImage::from_pixel(32, 32, image::Rgba([255, 0, 0, 255]))
+            .save(&tmp)
+            .unwrap();
+        let icon = load_image(&tmp).expect("decode png");
         assert_eq!(icon.width, 32);
         assert_eq!(icon.height, 32);
         assert_eq!(icon.rgba.len(), 32 * 32 * 4);
         assert_eq!(&icon.rgba[0..4], &[255, 0, 0, 255]); // first pixel red
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn embedded_icon_loads() {
+        let icon = embedded_icon().expect("embedded icon");
+        assert!(icon.width > 0 && icon.height > 0);
+        assert_eq!(icon.rgba.len(), (icon.width * icon.height * 4) as usize);
     }
 }

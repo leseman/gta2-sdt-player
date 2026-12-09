@@ -106,6 +106,12 @@ fi
 # Also leave a plain binary for terminal / CLI use.
 cp "target/release/${BIN_NAME}" "./${BIN_NAME}"
 
+# On macOS arm64 an unsigned (or `cp`-invalidated) binary is killed at
+# exec; apply ad-hoc signing to the CLI copy as well.
+if command -v codesign >/dev/null 2>&1; then
+    codesign --force --sign - "./${BIN_NAME}" >/dev/null 2>&1 || true
+fi
+
 echo "==> Done"
 echo "    ${PWD}/${APP_DIR}   (double-click)"
 echo "    ${PWD}/${BIN_NAME}  (terminal / CLI)"
