@@ -61,13 +61,15 @@ impl AudioOut {
         Ok(())
     }
 
-    /// Replace whatever is queued with interleaved stereo i16 samples at
-    /// `sample_rate`, start playing. Conversion to f32 happens lazily while
-    /// playing (half the memory of f32 buffers). Whatever was playing is
-    /// stopped first. `looped` repeats forever; Stop / replacement clears it.
-    pub fn play_stereo_i16_with_loop(
+    /// Replace whatever is queued with interleaved i16 samples (`channels`
+    /// 1 = mono, 2 = stereo) at `sample_rate`, start playing. Conversion to
+    /// f32 happens lazily while playing (half the memory of f32 buffers).
+    /// Whatever was playing is stopped first. `looped` repeats forever;
+    /// Stop / replacement clears it.
+    pub fn play_i16_with_loop(
         &self,
         samples: std::sync::Arc<[i16]>,
+        channels: u16,
         sample_rate: u32,
         volume: f32,
         looped: bool,
@@ -77,7 +79,7 @@ impl AudioOut {
             return Ok(());
         }
         let rate = NonZeroU32::new(sample_rate).ok_or("sample rate is 0")?;
-        let channels = NonZeroU16::new(2).unwrap();
+        let channels = NonZeroU16::new(channels.max(1)).unwrap();
         let source = I16Source::new(samples, rate.get(), channels.get());
         if looped {
             use rodio::Source;
@@ -189,14 +191,18 @@ impl rodio::Source for I16Source {
     }
 }
 
-/// Render interleaved stereo i16 samples to a 16-bit PCM WAV file.
-pub fn write_wav_stereo_i16(
+/// Render interleaved i16 samples (1 = mono, 2 = stereo) to a 16-bit PCM
+/// WAV file.
+pub fn write_wav_i16(
     path: &std::path::Path,
     sample_rate: u32,
+    channels: u16,
     interleaved: &[i16],
 ) -> std::io::Result<()> {
+    let channels = channels.max(1);
+    let bytes_per_frame = channels as u32 * 2;
     let data_len = (interleaved.len() * 2) as u32;
-    let byte_rate = sample_rate * 4;
+    let byte_rate = sample_rate * bytes_per_frame;
     let mut out = Vec::with_capacity(44 + data_len as usize);
     out.extend_from_slice(b"RIFF");
     out.extend_from_slice(&(36 + data_len).to_le_bytes());
@@ -204,10 +210,10 @@ pub fn write_wav_stereo_i16(
     out.extend_from_slice(b"fmt ");
     out.extend_from_slice(&16u32.to_le_bytes()); // fmt chunk len
     out.extend_from_slice(&1u16.to_le_bytes()); // PCM
-    out.extend_from_slice(&2u16.to_le_bytes()); // stereo
+    out.extend_from_slice(&channels.to_le_bytes());
     out.extend_from_slice(&sample_rate.to_le_bytes());
     out.extend_from_slice(&byte_rate.to_le_bytes());
-    out.extend_from_slice(&4u16.to_le_bytes()); // block align
+    out.extend_from_slice(&(bytes_per_frame as u16).to_le_bytes()); // block align
     out.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
     out.extend_from_slice(b"data");
     out.extend_from_slice(&data_len.to_le_bytes());
@@ -217,11 +223,12 @@ pub fn write_wav_stereo_i16(
     std::fs::write(path, out)
 }
 
-/// High-quality windowed-sinc (**Lanczos-3**) resample of interleaved
-/// stereo i16 audio from `rate_in` to `rate_out`. Preserves high-frequency
-/// content much better than linear interpolation; used for XA export.
-pub fn resample_stereo_lanczos(samples: &[i16], rate_in: u32, rate_out: u32) -> Vec<i16> {
-    if samples.len() < 4 || rate_in == 0 || rate_out == 0 || rate_in == rate_out {
+/// High-quality windowed-sinc (**Lanczos-3**) resample of interleaved i16
+/// audio with `channels` (1 = mono, 2 = stereo) from `rate_in` to
+/// `rate_out`.
+pub fn resample_lanczos(samples: &[i16], channels: u16, rate_in: u32, rate_out: u32) -> Vec<i16> {
+    let channels = channels.max(1) as usize;
+    if samples.len() < channels * 2 || rate_in == 0 || rate_out == 0 || rate_in == rate_out {
         return samples.to_vec();
     }
     const A: i32 = 3; // Lanczos-3 window
@@ -243,24 +250,20 @@ pub fn resample_stereo_lanczos(samples: &[i16], rate_in: u32, rate_out: u32) -> 
         }
     }
 
-    let in_frames = samples.len() / 2;
+    let in_frames = samples.len() / channels;
     let out_frames = in_frames * rate_out as usize / rate_in as usize;
-    let mut out = Vec::with_capacity(out_frames * 2);
+    let mut out = Vec::with_capacity(out_frames * channels);
     let ratio = rate_in as f64 / rate_out as f64;
     for i in 0..out_frames {
         let src = i as f64 * ratio;
         let k = src.floor() as i32;
-        let mut ch_vals = [0.0f64; 2];
-        for (ch_val, ch) in ch_vals.iter_mut().zip(0..2) {
+        for ch in 0..channels {
             let mut acc = 0.0f64;
             for j in (k - (A - 1))..=(k + A) {
                 let idx = j.clamp(0, in_frames as i32 - 1) as usize;
-                acc += samples[idx * 2 + ch] as f64 * lanczos_kernel(src - j as f64, a_f);
+                acc += samples[idx * channels + ch] as f64 * lanczos_kernel(src - j as f64, a_f);
             }
-            *ch_val = acc;
-        }
-        for v in ch_vals {
-            let v = v.round().clamp(-32768.0, 32767.0) as i16;
+            let v = acc.round().clamp(-32768.0, 32767.0) as i16;
             out.push(v);
         }
     }
@@ -546,7 +549,7 @@ mod loop_device_tests {
             samples.push(v as i16);
             samples.push(v as i16);
         }
-        let out = resample_stereo_lanczos(&samples, rate_in, rate_out);
+        let out = resample_lanczos(&samples, 2, rate_in, rate_out);
         // reference tone at output rate
         let out_frames = out.len() / 2;
         let mut err_l = 0.0f64;
@@ -581,7 +584,7 @@ mod loop_device_tests {
     #[test]
     fn resample_stereo_lanczos_passthrough_when_rate_equal() {
         let samples: Vec<i16> = (0..1000).collect();
-        let out = resample_stereo_lanczos(&samples, 18900, 18900);
+        let out = resample_lanczos(&samples, 2, 18900, 18900);
         assert_eq!(out, samples);
     }
 }

@@ -161,6 +161,15 @@ a folder); output stereo at 44.1 kHz; naming `{stem}_xa_stream{N}.{wav|mp3}`. **
 Stop**, volume, **Loop current / Loop all**, progress, Prev / Next, and
 keyboard arrows work as for samples.
 
+**Dual-mono streams (two programs in one channel):** in shipped
+`BIL.XA` / `STE.XA` / `WIL.XA`, streams **5 and 6 are dual-mono** — L and
+R carry two *independent* mono programs (verified: L/R each smooth audio,
+LR correlation ≈ 0 within and across groups; e.g. a police/emergency
+radio on one side, the 'Zaibatsu' station on the other). The player
+detects this and lists them as **two mono programs** (`Stream 5·L`,
+`Stream 5·R`), played/exported as mono 18.9 kHz. Stereo streams (0–4, 7)
+are unaffected. FRONTEND.XA (4 streams) has no dual-mono streams.
+
 **Format (verified against shipped GTA2 PS1 files + Sony CD-XA docs):**
 
 * The disc's XA stream was copied as **2,048-byte sectors** (Mode 2 Form 1

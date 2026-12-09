@@ -67,6 +67,23 @@ pub const FRAMES_PER_GROUP: usize = UNITS_PER_GROUP * UNIT_SAMPLES / 2;
 pub const XA_SAMPLE_RATE: u32 = 18_900;
 /// Maximum number of sector-interleaved streams CD-XA supports.
 pub const XA_MAX_STREAMS: usize = 8;
+
+/// Per-stream audio layout.
+///
+/// CD-XA carries a mono/stereo flag per channel in the (here stripped)
+/// sector subheaders. Shipped GTA2 district XA files interleave 8 streams:
+/// channels 0–4 and 7 are stereo, but **channels 5 and 6 pack two
+/// independent mono programs into one stereo stream** (verified across
+/// BIL/STE/WIL: L and R are each smooth audio, LR correlation ≈ 0 within
+/// and across groups; e.g. police/emergency radio on one side, a music
+/// station on the other).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StreamMode {
+    /// Stereo program (L/R correlated).
+    Stereo,
+    /// Two independent mono programs: side 0 = L, side 1 = R.
+    DualMono,
+}
 /// Sector layout: 2,048-byte sectors, 16 groups (GTA2 PS1 XA files).
 pub const SECTOR_BYTES_2048: usize = 2048;
 /// Groups per sector for the 2,048-byte layout.
@@ -101,6 +118,8 @@ pub struct XaFile {
     /// the 2,048-byte layout (2 missing groups per sector); full 2,304-byte
     /// sectors need no bridge. Can be toggled in the GUI.
     pub bridge_gaps: bool,
+    /// Detected layout per stream (see [`StreamMode`]).
+    pub stream_modes: Vec<StreamMode>,
 }
 
 impl XaFile {
@@ -129,7 +148,7 @@ impl XaFile {
         let (sector_bytes, groups_per_sector, period, bridge_gaps) = choose_layout(&data);
         let sectors = data.len() / sector_bytes;
         let leftover_groups = (data.len() % sector_bytes) / GROUP_BYTES;
-        Ok(XaFile {
+        let mut xa = XaFile {
             path,
             data,
             sectors,
@@ -139,7 +158,12 @@ impl XaFile {
             sector_bytes,
             groups_per_sector,
             bridge_gaps,
-        })
+            stream_modes: Vec::new(),
+        };
+        xa.stream_modes = (0..xa.channel_count())
+            .map(|s| xa.probe_stream_mode(s))
+            .collect();
+        Ok(xa)
     }
 
     /// Number of interleaved streams available to play.
@@ -174,6 +198,130 @@ impl XaFile {
         (0..self.channel_count())
             .map(|c| self.channel_duration_secs(c))
             .sum()
+    }
+
+    /// Probe a stream's layout by decoding its first ~250 sectors and
+    /// checking whether L and R are independent smooth programs
+    /// (dual-mono) or correlated stereo.
+    fn probe_stream_mode(&self, stream: usize) -> StreamMode {
+        let probe_sectors = 250.min(self.sectors_for_channel(stream));
+        if probe_sectors == 0 {
+            return StreamMode::Stereo;
+        }
+        let period = self.period.max(1);
+        let mut states = [[0i32; 2]; 2];
+        let mut samples: Vec<i16> = Vec::new();
+        for k in 0..probe_sectors {
+            let s = stream + k * period;
+            if s >= self.sectors {
+                break;
+            }
+            samples.extend(self.decode_sector(s, self.groups_per_sector, &mut states));
+        }
+        detect_stream_mode(&samples)
+    }
+
+    /// Detected layout of stream `stream`.
+    pub fn stream_mode(&self, stream: usize) -> StreamMode {
+        self.stream_modes
+            .get(stream)
+            .copied()
+            .unwrap_or(StreamMode::Stereo)
+    }
+
+    // -- Programs -----------------------------------------------------------
+    //
+    // A *program* is one playable audio stream. Stereo streams are one
+    // program; dual-mono streams (L/R = two independent mono programs)
+    // are two programs ("Stream N·L" / "Stream N·R").
+
+    /// Number of playable programs.
+    pub fn program_count(&self) -> usize {
+        (0..self.channel_count())
+            .map(|s| match self.stream_mode(s) {
+                StreamMode::Stereo => 1,
+                StreamMode::DualMono => 2,
+            })
+            .sum()
+    }
+
+    /// Stream index backing program `p`.
+    pub fn program_stream(&self, p: usize) -> usize {
+        let mut remaining = p;
+        for s in 0..self.channel_count() {
+            let taken = match self.stream_mode(s) {
+                StreamMode::Stereo => 1,
+                StreamMode::DualMono => 2,
+            };
+            if remaining < taken {
+                return s;
+            }
+            remaining -= taken;
+        }
+        self.channel_count().saturating_sub(1)
+    }
+
+    /// `None` for stereo programs; `Some(0)`/`Some(1)` = L/R side of a
+    /// dual-mono stream.
+    pub fn program_side(&self, p: usize) -> Option<usize> {
+        let stream = self.program_stream(p);
+        if self.stream_mode(stream) != StreamMode::DualMono {
+            return None;
+        }
+        // second program of the stream is side 1
+        let mut remaining = p;
+        for s in 0..=stream {
+            let taken = match self.stream_mode(s) {
+                StreamMode::Stereo => 1,
+                StreamMode::DualMono => 2,
+            };
+            if s == stream {
+                return Some(remaining);
+            }
+            remaining -= taken;
+        }
+        None
+    }
+
+    /// Human-readable program name.
+    pub fn program_name(&self, p: usize) -> String {
+        let stream = self.program_stream(p);
+        match self.program_side(p) {
+            None => format!("Stream {stream}"),
+            Some(0) => format!("Stream {stream}·L"),
+            Some(_) => format!("Stream {stream}·R"),
+        }
+    }
+
+    pub fn program_duration_secs(&self, p: usize) -> f64 {
+        self.channel_duration_secs(self.program_stream(p))
+    }
+
+    pub fn program_frames(&self, p: usize) -> usize {
+        self.channel_frames(self.program_stream(p))
+    }
+
+    pub fn program_byte_size(&self, p: usize) -> usize {
+        self.sectors_for_channel(self.program_stream(p)) * self.sector_bytes
+    }
+
+    pub fn program_first_sector_offset(&self, p: usize) -> usize {
+        self.program_stream(p) * self.sector_bytes
+    }
+
+    /// Decode program `p`. Returns `(samples, channels)`: stereo programs
+    /// decode to interleaved stereo (`channels == 2`); dual-mono programs
+    /// decode to mono (`channels == 1`).
+    pub fn decode_program(&self, p: usize) -> Result<(Vec<i16>, u16)> {
+        let stream = self.program_stream(p);
+        let samples = self.decode_channel(stream)?;
+        match self.program_side(p) {
+            None => Ok((samples, 2)),
+            Some(side) => {
+                let mono: Vec<i16> = samples.iter().skip(side).step_by(2).copied().collect();
+                Ok((mono, 1))
+            }
+        }
     }
 
     /// Decode stream `channel` in full. Returns interleaved stereo i16
@@ -412,6 +560,69 @@ fn choose_layout(data: &[u8]) -> (usize, usize, usize, bool) {
     }
     best.map(|(_, sb, gps, p, bridge)| (sb, gps, p, bridge))
         .unwrap_or((SECTOR_BYTES_2048, GROUPS_PER_SECTOR_2048, 1, true))
+}
+
+/// Detect whether decoded stereo samples are one stereo program (L/R
+/// correlated) or two independent mono programs packed as L/R.
+///
+/// Signature (verified on shipped GTA2 XA): dual-mono streams have LR
+/// correlation ≈ 0 (within groups, across groups, and at lag 1) while L
+/// and R are each smooth audio (autocorr > 0.45); stereo streams have
+/// LR ≥ 0.7.
+fn detect_stream_mode(samples: &[i16]) -> StreamMode {
+    let n = samples.len() / 2;
+    if n < 1_000 {
+        return StreamMode::Stereo;
+    }
+    let l: Vec<f64> = samples.iter().step_by(2).map(|&v| v as f64).collect();
+    let r: Vec<f64> = samples
+        .iter()
+        .skip(1)
+        .step_by(2)
+        .map(|&v| v as f64)
+        .collect();
+    let (Some(lr0), Some(l1), Some(r1)) = (corr(&l, &r), autocorr1(&l), autocorr1(&r)) else {
+        return StreamMode::Stereo;
+    };
+    if lr0.abs() < 0.35 && l1 > 0.45 && r1 > 0.45 {
+        StreamMode::DualMono
+    } else {
+        StreamMode::Stereo
+    }
+}
+
+/// Pearson correlation of two equal-length slices; `None` if either side
+/// has (near-)zero variance.
+fn corr(a: &[f64], b: &[f64]) -> Option<f64> {
+    let n = a.len().min(b.len());
+    if n < 2 {
+        return None;
+    }
+    let (a, b) = (&a[..n], &b[..n]);
+    let ma = a.iter().sum::<f64>() / n as f64;
+    let mb = b.iter().sum::<f64>() / n as f64;
+    let mut num = 0.0f64;
+    let mut da = 0.0f64;
+    let mut db = 0.0f64;
+    for i in 0..n {
+        let x = a[i] - ma;
+        let y = b[i] - mb;
+        num += x * y;
+        da += x * x;
+        db += y * y;
+    }
+    if da <= 1e-9 || db <= 1e-9 {
+        return None;
+    }
+    Some(num / (da * db).sqrt())
+}
+
+/// Lag-1 autocorrelation of a slice; `None` if (near-)zero variance.
+fn autocorr1(x: &[f64]) -> Option<f64> {
+    if x.len() < 2 {
+        return None;
+    }
+    corr(&x[..x.len() - 1], &x[1..])
 }
 
 /// Find an accompanying XA stream file for an SDT bank: same directory,
@@ -758,5 +969,167 @@ mod tests {
         }
         // Crucially, unit 2 outputs must reflect history from unit 0 etc.
         // Check L frame 28 (start of unit 2) differs from per-unit result.
+    }
+
+    /// Build a synthetic multi-stream XA file with per-frame L/R nibbles.
+    /// `dual_mono` streams get independent L/R run patterns (LR ≈ 0);
+    /// others get R = L (perfectly correlated stereo).
+    fn build_multi_stream_xa(
+        period: usize,
+        dual_mono: &[usize],
+        sectors_per_stream: usize,
+    ) -> Vec<u8> {
+        let dual: Vec<usize> = dual_mono.to_vec();
+        let mut stream = Vec::new();
+        let total_sectors = period * sectors_per_stream;
+        for s in 0..total_sectors {
+            let c = s % period;
+            let sector_in_stream = s / period;
+            let is_dual = dual.contains(&c);
+            for gi in 0..GROUPS_PER_SECTOR_2048 {
+                let mut g = [0u8; GROUP_BYTES];
+                // Distinct shift per stream (1..=8, filter 1) so header
+                // continuity can detect the interleave period.
+                let hb = 0x10 | ((c as u8) + 1);
+                for u in 0..UNITS_PER_GROUP {
+                    g[4 + u] = hb;
+                }
+                for u in 0..4 {
+                    g[u] = g[4 + u];
+                    g[12 + u] = g[8 + u];
+                }
+                for u in 0..UNITS_PER_GROUP {
+                    let p = u >> 1;
+                    let ch = u & 1;
+                    for k in 0..UNIT_SAMPLES {
+                        let frame = (sector_in_stream * GROUPS_PER_SECTOR_2048 + gi)
+                            * FRAMES_PER_GROUP
+                            + (p * UNIT_SAMPLES + k);
+                        // Dual-mono: L and R use different run lengths so
+                        // the two programs are genuinely independent
+                        // (matching the LR ≈ 0 signature of shipped files).
+                        let run_l = (frame / 8) % 4;
+                        let run_r = (frame / 13) % 4;
+                        let (l_nib, r_nib) = if is_dual {
+                            let l = run_l + 1;
+                            let r = match run_r {
+                                0 => 3,
+                                1 => 1,
+                                2 => 4,
+                                _ => 2,
+                            };
+                            (l, r)
+                        } else {
+                            let n = run_l + 1;
+                            (n, n)
+                        };
+                        let nib = if ch == 0 { l_nib } else { r_nib };
+                        let slot = 16 + k * 4 + p;
+                        if ch == 0 {
+                            g[slot] |= nib as u8; // low nibble
+                        } else {
+                            g[slot] |= (nib as u8) << 4; // high nibble
+                        }
+                    }
+                }
+                stream.extend_from_slice(&g);
+            }
+        }
+        stream
+    }
+
+    #[test]
+    fn detects_dual_mono_streams_and_splits_programs() {
+        // 8 streams; 5 and 6 are dual-mono (like shipped GTA2 XA).
+        let raw = build_multi_stream_xa(8, &[5, 6], 300);
+        let xa = XaFile::from_bytes(PathBuf::from("t.xa"), raw).unwrap();
+        assert_eq!(xa.period, 8);
+        assert_eq!(xa.stream_mode(0), StreamMode::Stereo);
+        assert_eq!(xa.stream_mode(5), StreamMode::DualMono);
+        assert_eq!(xa.stream_mode(6), StreamMode::DualMono);
+        assert_eq!(xa.stream_mode(7), StreamMode::Stereo);
+        assert_eq!(xa.program_count(), 10);
+
+        // program mapping: 0-4 stereo, 5 -> 5L, 6 -> 5R, 7 -> 6L, 8 -> 6R, 9 -> stream 7
+        assert_eq!(xa.program_stream(0), 0);
+        assert_eq!(xa.program_side(0), None);
+        assert_eq!(xa.program_name(0), "Stream 0");
+        assert_eq!(xa.program_stream(5), 5);
+        assert_eq!(xa.program_side(5), Some(0));
+        assert_eq!(xa.program_name(5), "Stream 5·L");
+        assert_eq!(xa.program_stream(6), 5);
+        assert_eq!(xa.program_side(6), Some(1));
+        assert_eq!(xa.program_name(6), "Stream 5·R");
+        assert_eq!(xa.program_stream(7), 6);
+        assert_eq!(xa.program_name(9), "Stream 7");
+
+        // decode: stereo program -> 2ch; dual-mono program -> mono 1ch
+        let (s0, ch0) = xa.decode_program(0).unwrap();
+        assert_eq!(ch0, 2);
+        assert_eq!(s0.len() % 2, 0);
+        let (m5, ch5) = xa.decode_program(5).unwrap();
+        assert_eq!(ch5, 1);
+        // mono length == stereo stream frame count
+        assert_eq!(m5.len(), xa.program_frames(5));
+
+        // L and R programs are independent smooth audio: high autocorr each,
+        // low cross-correlation.
+        let lf: Vec<f64> = m5.iter().map(|&v| v as f64).collect();
+        let (m6, _) = xa.decode_program(6).unwrap();
+        let rf: Vec<f64> = m6.iter().map(|&v| v as f64).collect();
+        let l1 = autocorr1(&lf).unwrap();
+        let r1 = autocorr1(&rf).unwrap();
+        let lr = corr(&lf, &rf).unwrap();
+        assert!(l1 > 0.45, "l1 {l1}");
+        assert!(r1 > 0.45, "r1 {r1}");
+        assert!(lr.abs() < 0.35, "lr {lr}");
+    }
+
+    #[test]
+    fn stereo_streams_stay_stereo_in_multi_stream_file() {
+        let raw = build_multi_stream_xa(8, &[], 300);
+        let xa = XaFile::from_bytes(PathBuf::from("t.xa"), raw).unwrap();
+        assert_eq!(xa.program_count(), 8);
+        assert!(xa.stream_modes.iter().all(|m| *m == StreamMode::Stereo));
+    }
+
+    #[test]
+    fn shipped_files_detect_dual_mono_streams_5_and_6() {
+        for (name, path, expect5) in [
+            (
+                "WIL",
+                "/Users/jimleseman/Opencode/TEMP files/PS1/DATA/AUDIO/WIL.XA",
+                StreamMode::DualMono,
+            ),
+            (
+                "BIL",
+                "/Users/jimleseman/Opencode/TEMP files/PS1/DATA/AUDIO/BIL.XA",
+                StreamMode::DualMono,
+            ),
+            (
+                "STE",
+                "/Users/jimleseman/Opencode/TEMP files/PS1/DATA/AUDIO/STE.XA",
+                StreamMode::DualMono,
+            ),
+            (
+                "FRONTEND",
+                "/Users/jimleseman/Opencode/TEMP files/FRONTEND.XA",
+                StreamMode::Stereo,
+            ),
+        ] {
+            if !std::path::Path::new(path).exists() {
+                continue;
+            }
+            let xa = XaFile::open(std::path::Path::new(path)).unwrap();
+            let modes: Vec<String> = (0..xa.channel_count())
+                .map(|s| format!("{}:{:?}", s, xa.stream_mode(s)))
+                .collect();
+            println!("{name}: period={} modes={modes:?}", xa.period);
+            if xa.channel_count() == 8 {
+                assert_eq!(xa.stream_mode(5), expect5, "{name} stream 5");
+                assert_eq!(xa.stream_mode(6), StreamMode::DualMono, "{name} stream 6");
+                assert_eq!(xa.program_count(), 10, "{name}");
+            }
+        }
     }
 }
