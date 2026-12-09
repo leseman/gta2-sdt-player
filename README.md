@@ -197,6 +197,16 @@ keyboard arrows work as for samples.
     decoder state per channel (L/R) carries across units, groups and
     sectors of the same stream. **Shift values 13..15 occur only in non-audio trailing
     padding**; real audio uses shift 0..12, filter 0..3.
+* **Sample rate:** XA streams ship with no per-stream rate info (disc
+  subheaders were stripped); shipped PS1 GTA2 XA streams are stereo
+  18,900 Hz, verified. A **Source rate** override in the details pane
+  (18,900 / 37,800 / 22,050 / 44,100 / other; CD-XA hardware also
+  supports 37,800 Hz stereo) retimes playback, progress, duration and
+  rendering. If a stream sounds slow/fast, test 37,800 Hz. FRONTEND.XA
+  (`FRONTEND/FRONTEND.XA`, menu) was checked: period **4** streams,
+  2,048/16; streams 0–2 verified valid stereo; stream 3 uncertain; rate
+  not recoverable from the file alone; test renders at 18.9k / 37.8k
+  were produced. 
 * **Sector-gap bridging:** because 2 groups (~12 ms) are missing per
   sector, sector seams within a stream are non-contiguous. The player
   **crossfades each seam over ~12 ms** (toggle **Bridge sector gaps

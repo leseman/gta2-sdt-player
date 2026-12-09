@@ -64,6 +64,7 @@ enum Action {
     ExportXaAll,
     SetXaExportStream(usize),
     SetXaBridge(bool),
+    SetXaSampleRate(u32),
     SetAutoPlay(bool),
     SetLoopCurrent(bool),
     SetLoopAll(bool),
@@ -993,6 +994,13 @@ impl SdtPlayerApp {
                     xa.bridge_gaps = enabled;
                 }
             }
+            Action::SetXaSampleRate(rate) => {
+                if let Some(xa) = &mut self.xa {
+                    if rate > 0 {
+                        xa.sample_rate = rate;
+                    }
+                }
+            }
             Action::SetAutoPlay(enabled) => self.auto_play = enabled,
             Action::SetLoopCurrent(enabled) => {
                 self.loop_current = enabled;
@@ -1508,6 +1516,38 @@ impl SdtPlayerApp {
                 ui.label(format!("{count} (period {})", xa.period));
                 ui.end_row();
             });
+
+        ui.add_space(8.0);
+        {
+            // Source-rate override (no per-stream rate info was preserved in
+            // this copy; shipped streams are stereo CD-XA at 18.9 kHz, but
+            // some streams/files may use another rate).
+            let cur_rate = xa.sample_rate;
+            let mut picked_rate = cur_rate;
+            ui.horizontal(|ui| {
+                ui.label("Source rate");
+                egui::ComboBox::from_id_salt("xa_sample_rate")
+                    .selected_text(format!("{cur_rate} Hz"))
+                    .show_ui(ui, |ui| {
+                        for rate in [18_900u32, 37_800, 22_050, 44_100, 11_025, 8_000] {
+                            ui.selectable_value(&mut picked_rate, rate, format!("{rate} Hz"));
+                        }
+                    });
+                // free-form entry
+                let mut rate_txt = cur_rate.to_string();
+                let resp = ui.add(egui::TextEdit::singleline(&mut rate_txt).desired_width(70.0));
+                if resp.lost_focus() || ui.button("Set").clicked() {
+                    if let Ok(v) = rate_txt.trim().parse::<u32>() {
+                        if v > 0 {
+                            picked_rate = v;
+                        }
+                    }
+                }
+            });
+            if picked_rate != cur_rate && picked_rate > 0 {
+                actions.push(Action::SetXaSampleRate(picked_rate));
+            }
+        }
 
         ui.add_space(8.0);
         if xa.sector_bytes == crate::xa::SECTOR_BYTES_2048 {
@@ -2324,5 +2364,41 @@ mod tests {
         let mut app2 = test_app(vec![entry(0, 8000, 4, 0, 0, 0)]);
         app2.remember_export_dir(&dst.join("clip.wav"));
         assert_eq!(app2.last_export_dir, Some(dst));
+    }
+
+    #[test]
+    fn source_rate_scales_render_duration() {
+        let mut xa = XaFile::from_bytes(
+            PathBuf::from("x.xa"),
+            vec![0u8; crate::xa::SECTOR_BYTES_2048 * 16],
+        )
+        .unwrap();
+        xa.period = 1;
+        let base_dur = xa.channel_duration_secs(0); // assumes XA_SAMPLE_RATE
+        for rate in [18_900u32, 37_800, 22_050] {
+            let mut x = XaFile::from_bytes(
+                PathBuf::from("x.xa"),
+                vec![0u8; crate::xa::SECTOR_BYTES_2048 * 16],
+            )
+            .unwrap();
+            x.period = 1;
+            x.sample_rate = rate;
+            let tmp =
+                std::env::temp_dir().join(format!("rate-test-{rate}-{}.wav", std::process::id()));
+            render_xa_wav(&x, 0, &tmp, 44_100).unwrap();
+            // read back duration
+            let dur = wav_duration_secs(&tmp);
+            let expect = base_dur * crate::xa::XA_SAMPLE_RATE as f64 / rate as f64;
+            assert!(
+                (dur - expect).abs() < 0.05,
+                "rate {rate} dur {dur} expect {expect}"
+            );
+        }
+    }
+
+    fn wav_duration_secs(p: &std::path::Path) -> f64 {
+        let bytes = std::fs::read(p).unwrap();
+        let data_len = u32::from_le_bytes(bytes[40..44].try_into().unwrap()) as f64;
+        data_len / 4.0 / 44_100.0 // stereo i16
     }
 }
