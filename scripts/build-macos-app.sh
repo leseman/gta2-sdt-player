@@ -28,6 +28,42 @@ rm -rf "${APP_DIR}"
 mkdir -p "${APP_DIR}/Contents/MacOS" "${APP_DIR}/Contents/Resources"
 cp "target/release/${BIN_NAME}" "${APP_DIR}/Contents/MacOS/${BIN_NAME}"
 
+# --- App icon (optional) ---------------------------------------------------
+# Look for src/icon.* / src/app-icon.* / src/logo.* (.icns, .png, .jpg, ...).
+ICON_SRC=""
+for cand in     src/icon.icns src/AppIcon.icns src/app-icon.icns src/appicon.icns     src/icon.png src/app-icon.png src/appicon.png src/logo.png src/icon.jpg src/icon.ico     src/icon.icns icon.png AppIcon.icns app-icon.png logo.png ; do
+    if [ -f "${cand}" ]; then ICON_SRC="${cand}"; break; fi
+done
+
+ICON_KEY=""
+if [ -n "${ICON_SRC}" ]; then
+    RES_ICON="${APP_DIR}/Contents/Resources/AppIcon.icns"
+    case "${ICON_SRC##*.}" in
+        icns|ICNS)
+            cp "${ICON_SRC}" "${RES_ICON}" ;;
+        png|PNG|jpg|JPG|jpeg|JPEG|ico|ICO|bmp|BMP|tiff|TIFF|webp|WEBP|gif|GIF)
+            if command -v sips >/dev/null 2>&1 && command -v iconutil >/dev/null 2>&1; then
+                ICONSET_TMP="$(mktemp -d)"
+                ICONSET="${ICONSET_TMP}/AppIcon.iconset"
+                mkdir -p "${ICONSET}"
+                for size in 16 32 128 256 512; do
+                    sips -z "${size}" "${size}" "${ICON_SRC}" \
+                        --out "${ICONSET}/icon_${size}x${size}.png" >/dev/null 2>&1 || true
+                    sips -z "$((size * 2))" "$((size * 2))" "${ICON_SRC}" \
+                        --out "${ICONSET}/icon_${size}x${size}@2x.png" >/dev/null 2>&1 || true
+                done
+                iconutil -c icns "${ICONSET}" -o "${RES_ICON}" >/dev/null 2>&1 || true
+                rm -rf "${ICONSET_TMP}"
+            fi ;;
+    esac
+    if [ -f "${RES_ICON}" ]; then
+        ICON_KEY=$'    <key>CFBundleIconFile</key>\n    <string>AppIcon</string>'
+        echo "==> Icon: ${ICON_SRC} -> ${RES_ICON}"
+    else
+        echo "==> Icon found (${ICON_SRC}) but could not convert; skipping app icon"
+    fi
+fi
+
 cat > "${APP_DIR}/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -49,6 +85,7 @@ cat > "${APP_DIR}/Contents/Info.plist" <<PLIST
     <string>${VERSION}</string>
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
+${ICON_KEY}
     <key>CFBundleSupportedPlatforms</key>
     <array>
         <string>MacOSX</string>

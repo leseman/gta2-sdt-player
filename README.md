@@ -4,9 +4,10 @@ A small **Rust + egui** GUI player for **SDT / RAW sound banks**, with GTA2
 (Grand Theft Auto 2) as the primary target.
 
 Open a `.sdt` sample index; the accompanying `.raw` file holding the actual
-audio is found automatically (same folder, same stem; you can point at it
-manually). Browse all samples, see what each one is, and use **Play / Pause /
-Stop**.
+audio is found automatically (same folder, same stem). Opening one source
+closes any other; you can only have one sound bank / stream loaded at a
+time. PS1 `.xa` streams can also be opened. Browse all samples, see what
+each one is, and use **Play / Pause / Stop**.
 
 ```bash
 cargo run --release
@@ -20,11 +21,21 @@ cargo run --release -- "Documents/GTA2/data/audio/bil.sdt"
 ./scripts/build-macos-app.sh
 ```
 
+### App icon
+
+Drop an image in `src/`. Common names are preferred (`icon.*`, `app.*`,
+`app-icon.*`, `appicon.*`, `logo.*`, `sdt*`); any decodable image in
+`src/` is picked up. **In-app window icon:** PNG / JPEG / ICO / BMP /
+WebP. **macOS app bundle icon** (`CFBundleIconFile`; `sips` + `iconutil`
+are used when available): `.icns` directly, or PNG / JPEG / ICO / BMP /
+WebP converted. With no image, a generated placeholder icon is used.
+Currently `src/` has no icon, so the generated one is active.
+
 Builds the release binary, leaves a plain `sdt-player` CLI binary in the
 repository root, and assembles a double-clickable **`SDT Player.app`** in
 the project folder (ad-hoc signed; no Apple Developer account needed).
-Inside the app use **Open SDT…**, or drag an `.sdt` (or `.raw`) file onto
-the window. A prebuilt copy of the binary at `target/release/sdt-player`
+Inside the app use **Open…**, or drag an `.sdt` or PS1 `.xa` file
+onto the window. A prebuilt copy of the binary at `target/release/sdt-player`
 is also produced by `cargo build --release`. Both `sdt-player` /
 `SDT Player.app` artifacts are git-ignored.
 
@@ -79,14 +90,128 @@ the documented GTA2 sound format.
     the details pane.
 * **Auto-detection** of `.raw`: `find_raw()` checks same directory + stem,
   `.raw` / `.RAW`, case-insensitive stem, extension case-insensitive.
-  Manual override available.
+  The app always relies on auto-discovery; `Bank::load` (library) accepts
+  an explicit RAW path. Single **Open…** opens `.sdt` / `.xa` only.
 
 GTA2 stubs: ids **99, 120, 121** (`COP_RADIO_IS`, `COP_RADIO_SPACER_A/B`)
 are 10-byte silent placeholders; in `wil`, id **136** is a stub as well.
 Several 5500 Hz samples have odd byte lengths, which rules out 16-bit for
 them. A total of ~293 s of audio per district bank.
 
+## PlayStation (PS1) banks
+
+The PS1 GTA2 discs ship **`BIL` / `STE` / `WIL`.SDT + .RAW** (uppercase;
+and an extra `.XA` stream per district). They use the **same 24-byte SDT
+index**, but `.raw` holds **Sony SPU-ADPCM**, not PCM:
+
+* `BIL`: **147** samples (not 320; a different sound set; no name table);
+  `STE` / `WIL` likewise. All offsets/sizes are multiples of 16; samples
+  are packed back to back. Verified: 147/147 entries in each bank pass.
+* **Encoding — SPU-ADPCM, mono.** Each 16-byte block carries 28 samples:
+  * byte 0: low nibble `shift` (0..12), high nibble `filter` (0..4)
+  * byte 1: flag bits (Sony SPU; bit 0 = loop end, bit 1 = loop repeat,
+    bit 2 = loop start). Shipped PS1 GTA2 uses flag byte `0` (normal),
+    `1` (end + mute), `2` (inert filler on body blocks of looping
+    samples), `3` (end + repeat → jump to loop address), `6` (loop
+    start; with bit 1 armed for repeat). **Verified shipped pattern:**
+    every one of 147 samples begins with a leading silent block;
+    **114 one-shots** = `0` + audio + flag `1` + trailing silent-dummy
+    block; **33 looping samples** = `0` + pre-loop + flag `6` (loop
+    start at some block L) + flag `2` body blocks + flag `3` at last
+    block, jumping back to L. Counts identical in shipped BIL / STE /
+    WIL. The player honors flag `1`/`3` *end* for one-shots: output stops
+    after the first end block; trailing dummy blocks are not rendered.
+    **Per-sample sub-loop regions are not emulated** (looping repeats
+    the whole sample, as it does on PC); flag `2` needs nothing. 
+    **SDT loop fields are present on PS1 but their unit is not verified
+    and observed values can exceed the sample size;** they do not
+    obviously match SPU blocks or SPU flag positions.
+  * bytes 2..16: 28 packed 4-bit nibbles, low nibble first
+  * Predictor: `K0 = [0, 60, 115, 98, 122]`, `K1 = [0, 0, -52, -55, -60]`;
+    per block: `sample = ((nibble << (12 - shift)) + ((old*K0[filter]
+    + older*K1[filter] + 32) >> 6))`, clamped to signed 16-bit; `old` /
+    `older` history carries across blocks. (Shift 13..15 would read as
+    shift=9 on hardware.)
+* **Sample rate** comes from the SDT `rate` field; verified on real data
+  (e.g. PS1 BIL entries 0/1 at 22050 Hz match their PC counterparts;
+  147 samples ≈ 94 s per bank per format notes). **Auto-detection:**
+  SPU-ADPCM is chosen when (nearly) all 16-aligned samples in the bank
+  pass a strict per-block shift/filter/flag scan; PC banks are unaffected
+  (0 false positives on `bil` / `ste` / `wil` / `fstyle`). A per-sample
+  encoding override (SPU-ADPCM / 16-bit / 8-bit unsigned) is in the
+  details pane.
+* Sample names: PS1 banks aren't one of the named stock tables; ids show
+  as `Sample N`.
+
+### `BIL.XA` / `STE.XA` / `WIL.XA` — streamed CD-XA audio
+
+Each PS1 district ships an ~110 MB **CD-XA ADPCM stereo stream**. Open
+it through the same **Open…** button (`.xa`, case-insensitive; drag &
+drop works; `.xa` paths work on the command line; CLI `--render-xa`
+renders a stream to stereo WAV at 44.1 kHz). **Only one source is loaded
+at a time** — opening an XA stream closes any sample bank, and vice
+versa. The streams are listed in the same sample table as bank samples
+(one stream per row; id, name, rate, byte size, duration, XA-ADPCM,
+offset, play; filter + navigation + details pane + transport work the
+same); press a row's **▶** or **Play**. In the bottom **Export** pane,
+pick **WAV / MP3** + a stream, then **Export selected…** (one stream)
+or **Export all…** (every stream to a folder); output stereo at 44.1
+kHz; naming `{stem}_xa_stream{N}.{wav|mp3}`. **Bridge sector gaps
+(crossfade)** in the details pane (when applicable). **Play / Pause /
+Stop**, volume, **Loop current / Loop all**, progress, Prev / Next, and
+keyboard arrows work as for samples.
+
+**Format (verified against shipped GTA2 PS1 files + Sony CD-XA docs):**
+
+* The disc's XA stream was copied as **2,048-byte sectors** (Mode 2 Form 1
+  user data): 110,673,920 bytes = **54,040 × 2,048**. Each sector holds
+  **16 sound groups of 128 bytes**. The original disc sectors were 2,304
+  bytes (18 groups); **the last 2 groups (~12 ms) of every sector were cut
+  off by the copy** and are not recoverable from this file. If a full-disc
+  2,304-byte-sector file is provided instead, 18 groups per sector are used
+  and there is no per-sector gap.
+* **8 stereo streams interleaved sector by sector**: stream `n` is sectors
+  `n, n+8, n+16, …`; stream `n`, sector `k` lives at file offset
+  `(k*8 + n) * 2048`. (Period auto-detected 1..=8 from header continuity;
+  shipped files resolve to **8** across the whole file. Earlier readings
+  suggesting 7 were an artifact of using 2,304-byte framing on 2,048-byte
+  data: 8 × 2,304 = 9 × 2,048, so 2,048-byte boundaries aliased.)
+* Per stream: 6,755 sectors × 16 groups = 108,080 groups, stereo 4-bit
+  ADPCM at **18,900 Hz**, ~**640 s** each (~**85.4 min total** across 8).
+  No names; which stream is which station is unknown.
+* Sound group (128 bytes):
+  * bytes 0..3 = repeat of header bytes 4..7; bytes 4..11 = per-unit header
+    byte (`4+u` = unit `u`). Header byte: low nibble `shift` (0..12;
+    13..15 read as shift=9), `filter = (byte & 0x30) >> 4` (**0..3**;
+    CD-XA has four filters, unlike SPU-ADPCM's five); bits 6..7 unused.
+  * bytes 12..15 = repeat of header bytes 8..11
+  * bytes 16..127 = 28 words of 4 bytes; word `k`, byte `j` holds unit
+    `2j` sample `k` (low nibble) + unit `2j+1` sample `k` (high nibble).
+  * Stereo: **units 0,2,4,6 = left; 1,3,5,7 = right**; per 28-frame
+    sub-block `p` (4 per group): unit `2p` = L, unit `2p+1` = R;
+    output order per group is `[L0,R0…L27,R27][L28,R28…L55,R55]
+    [L56,R56…L83,R83][L84,R84…L111,R111]`.
+  * Predictor: `K0 = [0, 60, 115, 98, 122]`, `K1 = [0, 0, -52, -55, -60]`;
+    `sample = (nibble << (12 - shift)) + ((old*K0[filter]
+    + older*K1[filter] + 32) >> 6)`, clamped to signed 16-bit;
+    decoder state per channel (L/R) carries across units, groups and
+    sectors of the same stream. **Shift values 13..15 occur only in non-audio trailing
+    padding**; real audio uses shift 0..12, filter 0..3.
+* **Sector-gap bridging:** because 2 groups (~12 ms) are missing per
+  sector, sector seams within a stream are non-contiguous. The player
+  **crossfades each seam over ~12 ms** (toggle **Bridge sector gaps
+  (crossfade)**; duration is unchanged). With full 2,304-byte sectors no
+  bridge is needed.
+* Rendering `render-xa` outputs stereo. Playback + export are
+  resampled to **44,100 Hz** with **windowed-sinc (Lanczos-3)** rather
+  than plain linear interpolation; note rodio's built-in output-rate
+  resampler (44.1 kHz → output rate) is linear interpolation. Native
+  18,900 Hz output would need no conversion but isn't always accepted;
+  players that read 18,900 Hz can get a native-rate render. Export
+  targets 44,100 Hz because some players refuse 18,900 Hz WAV.
+
 ## Player
+
 
 * **Play** — start the selected sample from the beginning, or resume after
   Pause. If Play is pressed after Stop/Finish, the current/selected sample
@@ -173,6 +298,10 @@ affect anything beyond reading the SDT/RAW files you opened.
 sdt-player [FILE.sdt]                    open GUI, optionally pre-loading
 sdt-player --list FILE.sdt               list samples and exit
 sdt-player --render-wav FILE.sdt ID OUT.wav
+                                         render sample ID to WAV
+sdt-player --render-xa FILE.XA CHANNEL OUT.wav
+                                         render XA stream CHANNEL to stereo WAV
+                                         (44.1 kHz; PS1 CD-XA streams)
 sdt-player --scan DIR                    show SDT files + accompanying-RAW check
 sdt-player --version
 sdt-player --help

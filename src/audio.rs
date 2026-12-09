@@ -61,6 +61,35 @@ impl AudioOut {
         Ok(())
     }
 
+    /// Replace whatever is queued with interleaved stereo i16 samples at
+    /// `sample_rate`, start playing. Conversion to f32 happens lazily while
+    /// playing (half the memory of f32 buffers). Whatever was playing is
+    /// stopped first. `looped` repeats forever; Stop / replacement clears it.
+    pub fn play_stereo_i16_with_loop(
+        &self,
+        samples: std::sync::Arc<[i16]>,
+        sample_rate: u32,
+        volume: f32,
+        looped: bool,
+    ) -> Result<(), String> {
+        self.player.stop();
+        if samples.is_empty() {
+            return Ok(());
+        }
+        let rate = NonZeroU32::new(sample_rate).ok_or("sample rate is 0")?;
+        let channels = NonZeroU16::new(2).unwrap();
+        let source = I16Source::new(samples, rate.get(), channels.get());
+        if looped {
+            use rodio::Source;
+            self.player.append(source.repeat_infinite());
+        } else {
+            self.player.append(source);
+        }
+        self.player.set_volume(clamp_volume(volume));
+        self.player.play();
+        Ok(())
+    }
+
     /// Pause playback, keeping position.
     pub fn pause(&self) {
         self.player.pause();
@@ -100,6 +129,144 @@ pub fn clamp_volume(volume: f32) -> f32 {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Stereo i16 source + WAV output + resampling
+// ---------------------------------------------------------------------------
+
+/// rodio `Source` over interleaved stereo i16 samples, converting to f32
+/// (scaled by 1/32768) on the fly. Cheap to clone (shared buffer).
+#[derive(Clone)]
+pub struct I16Source {
+    data: std::sync::Arc<[i16]>,
+    pos: usize,
+    rate: u32,
+    channels: u16,
+    total_duration: Duration,
+}
+
+impl I16Source {
+    pub fn new(data: std::sync::Arc<[i16]>, sample_rate: u32, channels: u16) -> Self {
+        let rate = sample_rate.max(1);
+        let ch = channels.max(1);
+        let frames = data.len() as u64 / u64::from(ch);
+        let total_duration =
+            Duration::from_nanos(frames.saturating_mul(1_000_000_000) / u64::from(rate));
+        Self {
+            data,
+            pos: 0,
+            rate,
+            channels: ch,
+            total_duration,
+        }
+    }
+}
+
+impl Iterator for I16Source {
+    type Item = f32;
+    fn next(&mut self) -> Option<f32> {
+        let s = *self.data.get(self.pos)?;
+        self.pos += 1;
+        Some(s as f32 / 32768.0)
+    }
+}
+
+impl rodio::Source for I16Source {
+    fn current_span_len(&self) -> Option<usize> {
+        if self.pos >= self.data.len() {
+            Some(0)
+        } else {
+            Some(self.data.len())
+        }
+    }
+    fn channels(&self) -> NonZeroU16 {
+        NonZeroU16::new(self.channels).unwrap()
+    }
+    fn sample_rate(&self) -> NonZeroU32 {
+        NonZeroU32::new(self.rate).unwrap()
+    }
+    fn total_duration(&self) -> Option<Duration> {
+        Some(self.total_duration)
+    }
+}
+
+/// Render interleaved stereo i16 samples to a 16-bit PCM WAV file.
+pub fn write_wav_stereo_i16(
+    path: &std::path::Path,
+    sample_rate: u32,
+    interleaved: &[i16],
+) -> std::io::Result<()> {
+    let data_len = (interleaved.len() * 2) as u32;
+    let byte_rate = sample_rate * 4;
+    let mut out = Vec::with_capacity(44 + data_len as usize);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(36 + data_len).to_le_bytes());
+    out.extend_from_slice(b"WAVE");
+    out.extend_from_slice(b"fmt ");
+    out.extend_from_slice(&16u32.to_le_bytes()); // fmt chunk len
+    out.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    out.extend_from_slice(&2u16.to_le_bytes()); // stereo
+    out.extend_from_slice(&sample_rate.to_le_bytes());
+    out.extend_from_slice(&byte_rate.to_le_bytes());
+    out.extend_from_slice(&4u16.to_le_bytes()); // block align
+    out.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_len.to_le_bytes());
+    for &s in interleaved {
+        out.extend_from_slice(&s.to_le_bytes());
+    }
+    std::fs::write(path, out)
+}
+
+/// High-quality windowed-sinc (**Lanczos-3**) resample of interleaved
+/// stereo i16 audio from `rate_in` to `rate_out`. Preserves high-frequency
+/// content much better than linear interpolation; used for XA export.
+pub fn resample_stereo_lanczos(samples: &[i16], rate_in: u32, rate_out: u32) -> Vec<i16> {
+    if samples.len() < 4 || rate_in == 0 || rate_out == 0 || rate_in == rate_out {
+        return samples.to_vec();
+    }
+    const A: i32 = 3; // Lanczos-3 window
+    let a_f = A as f64;
+
+    fn sinc(x: f64) -> f64 {
+        if x.abs() < 1e-12 {
+            1.0
+        } else {
+            let px = std::f64::consts::PI * x;
+            px.sin() / px
+        }
+    }
+    fn lanczos_kernel(x: f64, a: f64) -> f64 {
+        if x.abs() >= a {
+            0.0
+        } else {
+            sinc(x) * sinc(x / a)
+        }
+    }
+
+    let in_frames = samples.len() / 2;
+    let out_frames = in_frames * rate_out as usize / rate_in as usize;
+    let mut out = Vec::with_capacity(out_frames * 2);
+    let ratio = rate_in as f64 / rate_out as f64;
+    for i in 0..out_frames {
+        let src = i as f64 * ratio;
+        let k = src.floor() as i32;
+        let mut ch_vals = [0.0f64; 2];
+        for (ch_val, ch) in ch_vals.iter_mut().zip(0..2) {
+            let mut acc = 0.0f64;
+            for j in (k - (A - 1))..=(k + A) {
+                let idx = j.clamp(0, in_frames as i32 - 1) as usize;
+                acc += samples[idx * 2 + ch] as f64 * lanczos_kernel(src - j as f64, a_f);
+            }
+            *ch_val = acc;
+        }
+        for v in ch_vals {
+            let v = v.round().clamp(-32768.0, 32767.0) as i16;
+            out.push(v);
+        }
+    }
+    out
+}
+
 /// Render mono f32 samples to a 16-bit PCM WAV file (used by CLI export +
 /// verification). Samples are clamped to [-1.0, 1.0].
 pub fn write_wav_mono_i16(
@@ -115,7 +282,9 @@ pub fn write_wav_mono_i16(
             } else {
                 0.0
             };
-            (s * 32767.0).round() as i16
+            // Scale by 32768 (matching i16 decode scaling); clamp before
+            // casting so +1.0 maps to 32767 and -1.0 to -32768.
+            ((s * 32768.0).round() as i32).clamp(-32768, 32767) as i16
         })
         .collect();
 
@@ -363,5 +532,56 @@ mod loop_device_tests {
         std::thread::sleep(Duration::from_millis(50));
         println!("after stop len check finished={}", audio.finished());
         assert!(audio.finished());
+    }
+
+    #[test]
+    fn resample_stereo_lanczos_beats_linear_on_sine() {
+        let rate_in = 18900u32;
+        let rate_out = 44100u32;
+        let freq = 3000.0f32;
+        let in_frames = rate_in as usize / 10;
+        let mut samples = Vec::with_capacity(in_frames * 2);
+        for i in 0..in_frames {
+            let v = (((i as f32) * freq * std::f32::consts::TAU) / rate_in as f32).sin() * 20000.0;
+            samples.push(v as i16);
+            samples.push(v as i16);
+        }
+        let out = resample_stereo_lanczos(&samples, rate_in, rate_out);
+        // reference tone at output rate
+        let out_frames = out.len() / 2;
+        let mut err_l = 0.0f64;
+        let mut err_lin = 0.0f64;
+        let mut sig = 0.0f64;
+        let lead = out_frames / 8;
+        let tail = out_frames - lead;
+        // simple linear rescaler for comparison
+        let ratio = rate_in as f64 / rate_out as f64;
+        for i in lead..tail {
+            let src = i as f64 * ratio;
+            let k = src.floor() as usize;
+            let f = src - k as f64;
+            let k1 = (k + 1).min(in_frames - 1);
+            let lin_l =
+                samples[k * 2] as f64 + (samples[k1 * 2] as f64 - samples[k * 2] as f64) * f;
+            let want = (((i as f64 / rate_out as f64) * freq as f64 * std::f64::consts::TAU).sin())
+                * 20000.0;
+            let got_l = out[i * 2] as f64;
+            err_l += (got_l - want).powi(2);
+            err_lin += (lin_l - want).powi(2);
+            sig += want * want;
+        }
+        let snr_l = 10.0 * (sig / err_l + 1e-30).log10();
+        let snr_lin = 10.0 * (sig / err_lin + 1e-30).log10();
+        assert!(
+            snr_l > snr_lin + 3.0,
+            "lanczos {snr_l:.1} vs linear {snr_lin:.1}"
+        );
+    }
+
+    #[test]
+    fn resample_stereo_lanczos_passthrough_when_rate_equal() {
+        let samples: Vec<i16> = (0..1000).collect();
+        let out = resample_stereo_lanczos(&samples, 18900, 18900);
+        assert_eq!(out, samples);
     }
 }

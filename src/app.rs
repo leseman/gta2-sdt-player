@@ -8,6 +8,7 @@ use eframe::egui;
 use crate::audio::AudioOut;
 use crate::export::{self, ExportFormat};
 use crate::sdt::{self, Bank, Encoding, SampleEntry};
+use crate::xa::XaFile;
 
 /// What's currently going on in the player.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -50,15 +51,19 @@ impl SortColumn {
 /// Deferred UI actions collected inside egui closures, applied afterwards.
 enum Action {
     OpenSdt,
-    OpenRaw,
+    OpenXaPath(PathBuf),
     Reload,
     OpenPath(PathBuf),
-    SetRawOverride(PathBuf),
     Select(usize),
     PlaySample(usize),
+    PlayXa(usize),
     Play,
     Pause,
     Stop,
+    ExportXa(usize),
+    ExportXaAll,
+    SetXaExportStream(usize),
+    SetXaBridge(bool),
     SetAutoPlay(bool),
     SetLoopCurrent(bool),
     SetLoopAll(bool),
@@ -75,7 +80,6 @@ enum Action {
 #[serde(default)]
 struct SavedState {
     last_sdt: Option<PathBuf>,
-    raw_override: Option<PathBuf>,
     last_dir: Option<PathBuf>,
     volume: f32,
     auto_play: bool,
@@ -89,7 +93,6 @@ impl Default for SavedState {
     fn default() -> Self {
         Self {
             last_sdt: None,
-            raw_override: None,
             last_dir: None,
             volume: 0.8,
             auto_play: false,
@@ -106,8 +109,6 @@ pub struct SdtPlayerApp {
 
     /// SDT file currently loaded (if any).
     sdt_path: Option<PathBuf>,
-    /// RAW file explicitly chosen by the user; otherwise auto-discovered.
-    raw_override: Option<PathBuf>,
     bank: Option<Bank>,
 
     /// Sample id selected in the list.
@@ -121,6 +122,14 @@ pub struct SdtPlayerApp {
 
     audio: Option<AudioOut>,
     audio_error: Option<String>,
+
+    /// Optional PS1 CD-XA stream (BIL.XA / STE.XA / WIL.XA, or loaded
+    /// manually); independent of any loaded sample bank.
+    xa: Option<XaFile>,
+    /// XA stream currently loaded in the player (if any).
+    xa_current: Option<usize>,
+    /// Which XA stream the XA section targets for play/export.
+    xa_export_stream: usize,
 
     error: Option<String>,
     status: String,
@@ -156,7 +165,6 @@ impl SdtPlayerApp {
         let mut app = Self {
             egui_ctx: cc.egui_ctx.clone(),
             sdt_path: None,
-            raw_override: None,
             bank: None,
             selected: None,
             current: None,
@@ -164,6 +172,9 @@ impl SdtPlayerApp {
             overrides: Vec::new(),
             audio: None,
             audio_error: None,
+            xa: None,
+            xa_current: None,
+            xa_export_stream: 0,
             error: None,
             status: "Open an SDT sound bank to begin.".to_string(),
             filter: String::new(),
@@ -180,15 +191,21 @@ impl SdtPlayerApp {
 
         // Precedence: explicitly passed file > last opened file > nothing.
         if let Some(path) = initial {
-            app.open_sdt(path);
+            let ext = path
+                .extension()
+                .map(|e| e.to_string_lossy().to_ascii_lowercase())
+                .unwrap_or_default();
+            if ext == "xa" {
+                app.open_xa(path);
+            } else {
+                app.open_sdt(path);
+            }
         } else if let Some(last_sdt) = saved.last_sdt.filter(|p| p.is_file()) {
-            // Re-open the last bank, restoring any explicit RAW override.
-            let raw_override = saved.raw_override.filter(|p| p.is_file());
+            // Re-open the last bank.
             app.last_dir = saved
                 .last_dir
                 .or_else(|| last_sdt.parent().map(|p| p.to_path_buf()));
             app.sdt_path = Some(last_sdt);
-            app.raw_override = raw_override;
             app.load_bank();
         } else if let Some(dir) = saved.last_dir {
             app.last_dir = Some(dir);
@@ -199,34 +216,71 @@ impl SdtPlayerApp {
     // -- Bank loading -------------------------------------------------------
 
     fn open_sdt(&mut self, path: PathBuf) {
-        self.raw_override = None;
+        self.stop();
         self.last_dir = path.parent().map(|p| p.to_path_buf());
         self.sdt_path = Some(path.clone());
+        // Only one source at a time: opening a sample bank closes any XA.
+        self.xa = None;
+        self.xa_current = None;
+        self.xa_export_stream = 0;
         self.load_bank();
     }
 
-    fn open_sdt_dialog(&mut self) {
+    /// One open dialog for everything: `.sdt` sample banks, PS1 `.xa`
+    /// streams, `.raw` data, anything. Opening one source closes any other.
+    fn open_any_dialog(&mut self) {
         let mut dialog = rfd::FileDialog::new()
+            .add_filter("Sound bank / stream", &["sdt", "SDT", "xa", "XA"])
             .add_filter("SDT sound bank", &["sdt", "SDT"])
+            .add_filter("XA audio stream", &["xa", "XA"])
             .add_filter("All files", &["*"]);
         if let Some(dir) = self.preferred_dir() {
             dialog = dialog.set_directory(dir);
         }
         if let Some(path) = dialog.pick_file() {
-            self.open_sdt(path);
+            let ext = path
+                .extension()
+                .map(|e| e.to_string_lossy().to_ascii_lowercase())
+                .unwrap_or_default();
+            if ext == "xa" {
+                self.open_xa(path);
+            } else if ext == "sdt" {
+                self.open_sdt(path);
+            } else {
+                // Anything else: try it as an SDT bank.
+                self.open_sdt(path);
+            }
         }
     }
 
-    fn open_raw_dialog(&mut self) {
-        let mut dialog = rfd::FileDialog::new()
-            .add_filter("RAW audio data", &["raw", "RAW"])
-            .add_filter("All files", &["*"]);
-        if let Some(dir) = self.preferred_dir() {
-            dialog = dialog.set_directory(dir);
-        }
-        if let Some(path) = dialog.pick_file() {
-            self.raw_override = Some(path);
-            self.reload();
+    fn open_xa(&mut self, path: PathBuf) {
+        self.stop();
+        // Only one source at a time: opening XA closes any sample bank.
+        self.bank = None;
+        self.sdt_path = None;
+        self.overrides.clear();
+        self.selected = None;
+        self.current = None;
+        self.xa_current = None;
+        match XaFile::open(&path) {
+            Ok(stream) => {
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| path.display().to_string());
+                let streams = stream.channel_count();
+                let total_min = stream.total_duration_secs() / 60.0;
+                self.xa = Some(stream);
+                self.xa_current = None;
+                self.xa_export_stream = 0;
+                self.error = None;
+                self.status =
+                    format!("Loaded XA stream {name}: {streams} streams, {total_min:.1} min total");
+                self.last_dir = path.parent().map(|p| p.to_path_buf());
+            }
+            Err(e) => {
+                self.error = Some(format!("Failed to load XA {}: {e}", path.display()));
+            }
         }
     }
 
@@ -253,7 +307,7 @@ impl SdtPlayerApp {
         };
         self.stop();
 
-        match Bank::load(&sdt_path, self.raw_override.as_deref()) {
+        match Bank::load(&sdt_path, None) {
             Ok(bank) => {
                 let name = bank
                     .sdt_path
@@ -265,6 +319,7 @@ impl SdtPlayerApp {
                     .file_name()
                     .map(|n| n.to_string_lossy().to_string())
                     .unwrap_or_else(|| bank.raw_path.display().to_string());
+
                 let n = bank.len();
                 let warn_count = bank.warnings.len();
                 let total = bank.expected_raw_len();
@@ -292,6 +347,8 @@ impl SdtPlayerApp {
                 self.overrides.clear();
                 self.selected = None;
                 self.current = None;
+                self.xa = None;
+                self.xa_current = None;
             }
         }
     }
@@ -303,10 +360,7 @@ impl SdtPlayerApp {
             return ov;
         }
         match &self.bank {
-            Some(bank) => match bank.entries.get(idx) {
-                Some(entry) => sdt::detect_encoding(entry),
-                None => Encoding::S16Le,
-            },
+            Some(bank) => bank.encoding(idx),
             None => Encoding::S16Le,
         }
     }
@@ -330,6 +384,13 @@ impl SdtPlayerApp {
                 self.status = format!("Resumed {}", self.current_name());
             }
             PlayerState::Stopped => {
+                // XA streams first; then samples.
+                if let Some(xa) = &self.xa {
+                    let count = xa.channel_count();
+                    let ch = self.xa_export_stream.min(count.saturating_sub(1));
+                    self.start_xa_channel(ch);
+                    return;
+                }
                 let idx = self.selected.or(self.current).unwrap_or(0);
                 let in_range = self.bank.as_ref().map(|b| idx < b.len()).unwrap_or(false);
                 if in_range {
@@ -360,9 +421,19 @@ impl SdtPlayerApp {
     }
 
     fn current_name(&self) -> String {
+        if let Some(ch) = self.xa_current {
+            return self.xa_name(ch);
+        }
         match self.current {
             Some(idx) => self.sample_name(idx),
             None => String::new(),
+        }
+    }
+
+    fn xa_name(&self, channel: usize) -> String {
+        match &self.xa {
+            Some(xa) => format!("XA stream {channel}/{}", xa.channel_count()),
+            None => format!("XA stream {channel}"),
         }
     }
 
@@ -439,6 +510,29 @@ impl SdtPlayerApp {
 
     /// Move selection `delta` steps (with wraparound) through visible samples.
     fn navigate(&mut self, delta: isize) {
+        // PS1 CD-XA streams navigate stream by stream.
+        if let Some(xa) = &self.xa {
+            let len = xa.channel_count();
+            if len == 0 {
+                return;
+            }
+            let cur = self
+                .xa_current
+                .or(if self.xa_export_stream < len {
+                    Some(self.xa_export_stream)
+                } else {
+                    None
+                })
+                .unwrap_or(0);
+            let len_i = len as isize;
+            let new_pos = (cur as isize + delta).rem_euclid(len_i) as usize;
+            self.xa_export_stream = new_pos;
+            if self.auto_play || self.loop_all {
+                self.start_xa_channel(new_pos);
+            }
+            return;
+        }
+
         let ids = self.filtered_indices();
         if ids.is_empty() {
             return;
@@ -567,6 +661,7 @@ impl SdtPlayerApp {
     }
 
     fn start_sample(&mut self, idx: usize) {
+        self.xa_current = None;
         let encoding = self.encoding_for(idx);
         let rate = match &self.bank {
             Some(bank) => match bank.entries.get(idx) {
@@ -649,6 +744,174 @@ impl SdtPlayerApp {
         }
     }
 
+    /// Play XA stream `channel` (one of the sector-interleaved streams).
+    fn start_xa_channel(&mut self, channel: usize) {
+        self.stop();
+        let Some(xa) = &self.xa else { return };
+        if channel >= xa.channel_count() {
+            self.error = Some(format!(
+                "XA stream {channel} out of range ({} streams)",
+                xa.channel_count()
+            ));
+            return;
+        }
+        let name = self.xa_name(channel);
+        let rate = xa.sample_rate;
+        let duration = xa.channel_duration_secs(channel);
+
+        // Decode the stream (can take a moment for ~10-minute streams).
+        let samples: Vec<i16> = match xa.decode_channel(channel) {
+            Ok(s) => s,
+            Err(e) => {
+                self.error = Some(format!("Cannot decode {name}: {e}"));
+                return;
+            }
+        };
+        if samples.is_empty() {
+            self.status = format!("{name}: empty / placeholder stream");
+            return;
+        }
+        // Better-than-linear resampling up front; rodio would otherwise
+        // linearly resample native rate to the output rate itself.
+        let play_rate = 44_100u32;
+        let shared: std::sync::Arc<[i16]> = if rate == play_rate {
+            samples.into()
+        } else {
+            crate::audio::resample_stereo_lanczos(&samples, rate, play_rate).into()
+        };
+
+        // Open audio device lazily.
+        if self.audio.is_none() {
+            match AudioOut::open() {
+                Ok(audio) => {
+                    audio.set_volume(self.volume);
+                    self.audio = Some(audio);
+                    self.audio_error = None;
+                }
+                Err(e) => {
+                    self.audio_error = Some(e.clone());
+                    self.error = Some(format!("Audio output unavailable: {e}"));
+                    return;
+                }
+            }
+        }
+
+        let looped = self.loop_current || self.loop_all;
+        let result = match &self.audio {
+            Some(audio) => audio.play_stereo_i16_with_loop(shared, play_rate, self.volume, looped),
+            None => return,
+        };
+
+        match result {
+            Ok(()) => {
+                self.current = None;
+                self.xa_current = Some(channel);
+                self.xa_export_stream = channel;
+                self.state = PlayerState::Playing;
+                self.playing_looped = looped;
+                self.error = None;
+                self.status = format!(
+                    "Playing {name} @ {rate} Hz, {duration:.3}s, stereo XA-ADPCM{}",
+                    if looped { ", looped" } else { "" }
+                );
+            }
+            Err(e) => {
+                self.error = Some(format!("Playback failed for {name}: {e}"));
+                self.stop();
+            }
+        }
+    }
+
+    /// Export XA stream `channel` to WAV or MP3 at 44,100 Hz stereo.
+    fn export_xa_channel_dialog(&mut self, channel: usize, format: ExportFormat) {
+        let Some(xa) = &self.xa else { return };
+        if channel >= xa.channel_count() {
+            return;
+        }
+        let stream = channel;
+        let stem = xa
+            .path
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "xa".to_string());
+        let suggested = format!(
+            "{}_xa_stream{stream}.{}",
+            export::sanitize_file_stem(&stem),
+            format.extension()
+        );
+
+        let mut dialog = rfd::FileDialog::new()
+            .add_filter(format.label(), &[format.extension()])
+            .set_file_name(suggested);
+        if let Some(dir) = self.preferred_dir() {
+            dialog = dialog.set_directory(dir);
+        }
+        let Some(mut out) = dialog.save_file() else {
+            return;
+        };
+        out.set_extension(format.extension());
+
+        match render_xa_export(xa, stream, &out, format) {
+            Ok(()) => {
+                self.error = None;
+                self.status = format!(
+                    "Exported XA stream {stream} as {} to {}",
+                    format.label(),
+                    out.display()
+                );
+            }
+            Err(e) => {
+                self.error = Some(format!("XA export failed for stream {stream}: {e}"));
+            }
+        }
+    }
+
+    /// Export every XA stream to a folder.
+    fn export_xa_all_dialog(&mut self) {
+        let Some(xa) = &self.xa else { return };
+        let format = self.export_format;
+
+        let mut dialog = rfd::FileDialog::new();
+        if let Some(dir) = self.preferred_dir() {
+            dialog = dialog.set_directory(dir);
+        }
+        let Some(out_dir) = dialog.pick_folder() else {
+            return;
+        };
+
+        let report = render_xa_all(xa, &out_dir, format);
+        self.status = report.summary(format, &out_dir);
+        if !report.failed.is_empty() {
+            let shown = report
+                .failed
+                .iter()
+                .take(5)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("; ");
+            self.error = Some(format!(
+                "{} export failure(s): {shown}{}",
+                report.failed.len(),
+                if report.failed.len() > 5 { " …" } else { "" }
+            ));
+        } else if !report.skipped.is_empty() {
+            let shown = report
+                .skipped
+                .iter()
+                .take(5)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("; ");
+            self.error = Some(format!(
+                "{} stream(s) skipped: {shown}{}",
+                report.skipped.len(),
+                if report.skipped.len() > 5 { " …" } else { "" }
+            ));
+        } else {
+            self.error = None;
+        }
+    }
+
     // -- Per-frame logic ----------------------------------------------------
 
     /// If no loop mode remains enabled, don't leave an infinite source
@@ -684,22 +947,27 @@ impl SdtPlayerApp {
 
     fn apply(&mut self, action: Action) {
         match action {
-            Action::OpenSdt => self.open_sdt_dialog(),
-            Action::OpenRaw => self.open_raw_dialog(),
+            Action::OpenSdt => self.open_any_dialog(),
+            Action::OpenXaPath(p) => self.open_xa(p),
             Action::Reload => self.reload(),
             Action::OpenPath(p) => self.open_sdt(p),
-            Action::SetRawOverride(p) => {
-                self.raw_override = Some(p);
-                self.reload();
-            }
             Action::Select(idx) => self.select_sample(idx),
             Action::PlaySample(idx) => {
                 self.selected = Some(idx);
                 self.start_sample(idx);
             }
+            Action::PlayXa(channel) => self.start_xa_channel(channel),
             Action::Play => self.play(),
             Action::Pause => self.pause(),
             Action::Stop => self.stop_and_report(),
+            Action::ExportXa(channel) => self.export_xa_channel_dialog(channel, self.export_format),
+            Action::ExportXaAll => self.export_xa_all_dialog(),
+            Action::SetXaExportStream(stream) => self.xa_export_stream = stream,
+            Action::SetXaBridge(enabled) => {
+                if let Some(xa) = &mut self.xa {
+                    xa.bridge_gaps = enabled;
+                }
+            }
             Action::SetAutoPlay(enabled) => self.auto_play = enabled,
             Action::SetLoopCurrent(enabled) => {
                 self.loop_current = enabled;
@@ -733,15 +1001,12 @@ impl SdtPlayerApp {
 
     fn header_ui(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
         ui.horizontal(|ui| {
-            if ui.button("Open SDT…").clicked() {
-                actions.push(Action::OpenSdt);
-            }
             if ui
-                .add_enabled(self.sdt_path.is_some(), egui::Button::new("Open RAW…"))
-                .on_hover_text("Point at the accompanying .raw file if it wasn't found")
+                .button("Open…")
+                .on_hover_text("Open a sound bank or stream: .sdt / PS1 .xa — one at a time; .sdt finds its .raw")
                 .clicked()
             {
-                actions.push(Action::OpenRaw);
+                actions.push(Action::OpenSdt);
             }
             if ui
                 .add_enabled(self.sdt_path.is_some(), egui::Button::new("Reload"))
@@ -784,6 +1049,20 @@ impl SdtPlayerApp {
             }
         });
 
+        if self.bank.is_some() || self.xa.is_some() {
+            ui.horizontal(|ui| {
+                ui.label("Filter:");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.filter)
+                        .hint_text("name or id…")
+                        .desired_width(240.0),
+                );
+                if ui.button("Clear").clicked() {
+                    self.filter.clear();
+                }
+            });
+        }
+
         if let Some(bank) = &self.bank {
             let raw_path = &bank.raw_path;
             let raw_len = bank.raw.len();
@@ -796,14 +1075,33 @@ impl SdtPlayerApp {
                 .enumerate()
                 .filter(|(i, _)| self.encoding_for(*i) == Encoding::U8)
                 .count();
-            let n16 = bank.len() - n8;
+            let nadpcm = bank
+                .entries
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| self.encoding_for(*i) == Encoding::SpuAdpcm)
+                .count();
+            let n16 = bank.len() - n8 - nadpcm;
+            let bank_kind = if bank.is_ps1_adpcm() {
+                "  ·  PS1 SPU-ADPCM"
+            } else {
+                ""
+            };
             ui.horizontal(|ui| {
                 ui.label(format!("RAW: {}", raw_path.display()));
                 ui.separator();
-                ui.label(format!("{} samples", bank.len()));
+                ui.label(format!("{} samples{bank_kind}", bank.len()));
             });
             ui.horizontal(|ui| {
-                ui.label(format!("{n16} × 16-bit, {n8} × 8-bit"));
+                let mut enc_summary = format!("{n16} × 16-bit, {n8} × 8-bit");
+                if nadpcm > 0 {
+                    enc_summary = format!("{nadpcm} × ADPCM (PS1)");
+                    if n16 + n8 > 0 {
+                        enc_summary =
+                            format!("{nadpcm} × ADPCM (PS1), {n16} × 16-bit, {n8} × 8-bit");
+                    }
+                }
+                ui.label(enc_summary);
                 ui.separator();
                 let size_label = if sum_ok {
                     egui::RichText::new(format!("{raw_len} bytes, packed OK"))
@@ -834,18 +1132,36 @@ impl SdtPlayerApp {
                             });
                     });
             }
+        }
 
+        if let Some(xa) = &self.xa {
+            let streams = xa.channel_count();
+            let xa_name = xa
+                .path
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| xa.path.display().to_string());
+            ui.add_space(4.0);
             ui.horizontal(|ui| {
-                ui.label("Filter:");
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.filter)
-                        .hint_text("name or id…")
-                        .desired_width(240.0),
-                );
-                if ui.button("Clear").clicked() {
-                    self.filter.clear();
-                }
+                ui.label(egui::RichText::new(format!("XA: {xa_name}")).strong());
+                ui.separator();
+                ui.label(format!(
+                    "{streams} streams · {} Hz stereo · {:.1} min total",
+                    xa.sample_rate,
+                    xa.total_duration_secs() / 60.0
+                ));
             });
+            let mut info = format!(
+                "CD-XA ADPCM; {}-byte sectors ({} groups/sector); period {}; per stream {:.1} min",
+                xa.sector_bytes,
+                xa.groups_per_sector,
+                xa.period,
+                xa.channel_duration_secs(0) / 60.0,
+            );
+            if xa.leftover_groups > 0 {
+                info.push_str(&format!("; {} trailing groups ignored", xa.leftover_groups));
+            }
+            ui.label(egui::RichText::new(info).small().weak());
         }
 
         if let Some(error) = &self.error {
@@ -855,9 +1171,14 @@ impl SdtPlayerApp {
     }
 
     fn list_ui(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+        // PS1 CD-XA stream: same table + player structure, one stream per row.
+        if self.xa.is_some() {
+            return self.xa_list_ui(ui, actions);
+        }
+
         let Some(bank) = &self.bank else {
             ui.centered_and_justified(|ui| {
-                ui.label("Open an SDT file (GTA2: Documents/GTA2/data/audio/*.sdt)");
+                ui.label("Open a sound bank (SDT + RAW, or PS1 XA), e.g. GTA2 audio or BIL.XA");
             });
             return;
         };
@@ -1002,7 +1323,202 @@ impl SdtPlayerApp {
         }
     }
 
+    fn xa_list_ui(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+        let Some(xa) = &self.xa else { return };
+        let count = xa.channel_count();
+        let picked = self.xa_export_stream.min(count.saturating_sub(1));
+        let playing_marker_for = |ch: usize, state: PlayerState, active: bool| match (active, state)
+        {
+            (true, PlayerState::Playing) => "▶ ",
+            (true, PlayerState::Paused) => "⏸ ",
+            _ => {
+                let _ = ch;
+                ""
+            }
+        };
+
+        let filter_lc = self.filter.trim().to_ascii_lowercase();
+        let rate = xa.sample_rate;
+
+        use egui_extras::{Column, TableBuilder};
+
+        let table = TableBuilder::new(ui)
+            .id_salt("xa_stream_table")
+            .striped(true)
+            .resizable(true)
+            .vscroll(true)
+            .auto_shrink([false, false])
+            .column(Column::auto().at_least(42.0).at_most(64.0))
+            .column(Column::remainder().at_least(170.0).clip(true))
+            .column(Column::auto().at_least(52.0))
+            .column(Column::auto().at_least(58.0))
+            .column(Column::auto().at_least(54.0))
+            .column(Column::auto().at_least(52.0))
+            .column(Column::auto().at_least(78.0))
+            .column(Column::auto().at_least(60.0))
+            .column(Column::auto().at_least(44.0));
+
+        table
+            .header(22.0, |mut header| {
+                for label in [
+                    "ID", "Name", "Rate", "Size", "Dur", "Enc", "Loop", "Offset", "Play",
+                ] {
+                    header.col(|ui| {
+                        ui.label(egui::RichText::new(label).strong());
+                    });
+                }
+            })
+            .body(|mut body| {
+                for ch in 0..count {
+                    let name = format!("XA stream {ch}");
+                    if !filter_lc.is_empty() {
+                        let hay = format!("{ch} {} {name} {rate}", name.to_ascii_lowercase());
+                        if !hay.contains(&filter_lc) {
+                            continue;
+                        }
+                    }
+                    let dur = xa.channel_duration_secs(ch);
+                    let byte_size = xa.sectors_for_channel(ch) * xa.sector_bytes;
+                    let first_sector_offset = ch * xa.sector_bytes;
+                    let is_playing = self.xa_current == Some(ch);
+                    let is_picked = picked == ch;
+
+                    body.row(22.0, |mut row| {
+                        row.col(|ui| {
+                            if ui.selectable_label(is_picked, ch.to_string()).clicked() {
+                                actions.push(Action::SetXaExportStream(ch));
+                            }
+                        });
+                        row.col(|ui| {
+                            let marker = playing_marker_for(ch, self.state, is_playing);
+                            if ui
+                                .selectable_label(is_picked, format!("{marker}{name}"))
+                                .clicked()
+                            {
+                                actions.push(Action::SetXaExportStream(ch));
+                            }
+                        });
+                        row.col(|ui| {
+                            ui.label(format!("{rate}"));
+                        });
+                        row.col(|ui| {
+                            ui.label(format!("{byte_size}"));
+                        });
+                        row.col(|ui| {
+                            ui.label(format!("{dur:.3}"));
+                        });
+                        row.col(|ui| {
+                            ui.label("XA-ADPCM");
+                        });
+                        row.col(|ui| {
+                            ui.label("-");
+                        });
+                        row.col(|ui| {
+                            ui.label(format!("{first_sector_offset}"));
+                        });
+                        row.col(|ui| {
+                            if ui.small_button("▶").on_hover_text("Play").clicked() {
+                                actions.push(Action::PlayXa(ch));
+                            }
+                        });
+                    });
+                }
+            });
+    }
+
+    fn xa_details_ui(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+        let Some(xa) = &self.xa else { return };
+        let count = xa.channel_count();
+        let ch = self.xa_export_stream.min(count.saturating_sub(1));
+        let name = format!("XA stream {ch}");
+
+        let dur = xa.channel_duration_secs(ch);
+        let frames = xa.channel_frames(ch);
+        let sectors = xa.sectors_for_channel(ch);
+        let byte_size = sectors * xa.sector_bytes;
+        let first_sector_offset = ch * xa.sector_bytes;
+
+        ui.heading(format!("#{ch} {name}"));
+        ui.add_space(4.0);
+
+        egui::Grid::new("xa_details_grid")
+            .num_columns(2)
+            .spacing([12.0, 4.0])
+            .show(ui, |ui| {
+                ui.label("Sample rate");
+                ui.label(format!("{} Hz", xa.sample_rate));
+                ui.end_row();
+                ui.label("Channels");
+                ui.label("stereo");
+                ui.end_row();
+                ui.label("Encoding");
+                ui.label("CD-XA ADPCM (4-bit)");
+                ui.end_row();
+                ui.label("Duration");
+                ui.label(format!("{dur:.4} s ({})", fmt_mmss(dur)));
+                ui.end_row();
+                ui.label("Samples per channel");
+                ui.label(format!("{frames}"));
+                ui.end_row();
+                ui.label("Byte size (stream share)");
+                ui.label(format!("{byte_size}"));
+                ui.end_row();
+                ui.label("Sectors in stream");
+                ui.label(format!("{sectors}"));
+                ui.end_row();
+                ui.label("Sector size");
+                ui.label(format!(
+                    "{} bytes, {} groups of {}",
+                    xa.sector_bytes,
+                    xa.groups_per_sector,
+                    crate::xa::GROUP_BYTES
+                ));
+                ui.end_row();
+                ui.label("First sector offset");
+                ui.label(format!(
+                    "{first_sector_offset} (byte {first_sector_offset:#x})"
+                ));
+                ui.end_row();
+                ui.label("Total streams");
+                ui.label(format!("{count} (period {})", xa.period));
+                ui.end_row();
+            });
+
+        ui.add_space(8.0);
+        if xa.sector_bytes == crate::xa::SECTOR_BYTES_2048 {
+            let mut bridge = xa.bridge_gaps;
+            if ui
+                .checkbox(&mut bridge, "Bridge sector gaps (crossfade)")
+                .on_hover_text(
+                    "The last 2 groups (~12 ms) of every sector are missing; crossfade each seam",
+                )
+                .changed()
+            {
+                actions.push(Action::SetXaBridge(bridge));
+            }
+            ui.label(
+                egui::RichText::new(
+                    "Sector seams are non-contiguous; crossfade hides the ~12 ms hole.",
+                )
+                .small()
+                .weak(),
+            );
+        }
+
+        ui.add_space(8.0);
+        ui.label(
+            egui::RichText::new(format!("Stream: {}", xa.path.display()))
+                .small()
+                .weak(),
+        );
+    }
+
     fn details_ui(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+        // PS1 CD-XA stream details (one source at a time).
+        if self.xa.is_some() {
+            return self.xa_details_ui(ui, actions);
+        }
+
         let Some(idx) = self.selected.or(self.current) else {
             ui.label("Select a sample.");
             return;
@@ -1014,7 +1530,7 @@ impl SdtPlayerApp {
 
         let name = bank.name(idx).unwrap_or_else(|| format!("Sample {idx}"));
         let encoding = self.encoding_for(idx);
-        let auto = sdt::detect_encoding(entry);
+        let auto = bank.encoding(idx);
         let cur_override = self.overrides.get(idx).copied().flatten();
 
         ui.heading(format!("#{idx} {name}"));
@@ -1039,16 +1555,25 @@ impl SdtPlayerApp {
                 ui.label("Duration");
                 ui.label(format!("{:.4} s", entry.duration_secs(encoding)));
                 ui.end_row();
+                let ps1_loop = bank.is_ps1_adpcm() && encoding == Encoding::SpuAdpcm;
                 ui.label("Loop start");
                 ui.label(if entry.loop_start != 0 {
-                    format!("{} bytes", entry.loop_start)
+                    if ps1_loop {
+                        format!("{} (unit unverified)", entry.loop_start)
+                    } else {
+                        format!("{} bytes", entry.loop_start)
+                    }
                 } else {
                     "none".to_string()
                 });
                 ui.end_row();
                 ui.label("Loop end");
                 ui.label(if entry.loop_end != 0 {
-                    format!("{} bytes", entry.loop_end)
+                    if ps1_loop {
+                        format!("{} (unit unverified)", entry.loop_end)
+                    } else {
+                        format!("{} bytes", entry.loop_end)
+                    }
                 } else {
                     "end of sample".to_string()
                 });
@@ -1058,6 +1583,18 @@ impl SdtPlayerApp {
                 ui.end_row();
             });
 
+        let ps1 = bank.is_ps1_adpcm() && encoding == Encoding::SpuAdpcm;
+        if ps1 {
+            ui.add_space(4.0);
+            ui.label(
+                egui::RichText::new(
+                    "PS1 SPU-ADPCM: SDT loop fields are present but their unit isn't                      verified; in-data SPU flags may mark loops. Looping repeats the                      whole sample.",
+                )
+                .small()
+                .weak(),
+            );
+        }
+
         ui.add_space(8.0);
         ui.label("Encoding");
         let mut new_override = cur_override;
@@ -1065,6 +1602,7 @@ impl SdtPlayerApp {
             None => format!("Auto ({})", auto.label()),
             Some(Encoding::S16Le) => Encoding::S16Le.label().to_string(),
             Some(Encoding::U8) => Encoding::U8.label().to_string(),
+            Some(Encoding::SpuAdpcm) => Encoding::SpuAdpcm.label().to_string(),
         };
         egui::ComboBox::from_id_salt("encoding_override")
             .selected_text(selected_text)
@@ -1076,6 +1614,11 @@ impl SdtPlayerApp {
                     Encoding::S16Le.label(),
                 );
                 ui.selectable_value(&mut new_override, Some(Encoding::U8), Encoding::U8.label());
+                ui.selectable_value(
+                    &mut new_override,
+                    Some(Encoding::SpuAdpcm),
+                    Encoding::SpuAdpcm.label(),
+                );
             });
         if new_override != cur_override {
             actions.push(Action::SetOverride(idx, new_override));
@@ -1100,18 +1643,19 @@ impl SdtPlayerApp {
             let playing = self.state == PlayerState::Playing;
             let paused = self.state == PlayerState::Paused;
             let have_bank = self.bank.as_ref().map(|b| !b.is_empty()).unwrap_or(false);
+            let have_playable = have_bank || self.xa.is_some();
 
             // Sample navigation.
             if ui
-                .add_enabled(have_bank, egui::Button::new("◀"))
-                .on_hover_text("Previous sample (← / ↑)")
+                .add_enabled(have_playable, egui::Button::new("◀"))
+                .on_hover_text("Previous sample / stream (← / ↑)")
                 .clicked()
             {
                 actions.push(Action::Navigate(-1));
             }
             if ui
-                .add_enabled(have_bank, egui::Button::new("▶"))
-                .on_hover_text("Next sample (→ / ↓)")
+                .add_enabled(have_playable, egui::Button::new("▶"))
+                .on_hover_text("Next sample / stream (→ / ↓)")
                 .clicked()
             {
                 actions.push(Action::Navigate(1));
@@ -1120,7 +1664,7 @@ impl SdtPlayerApp {
             ui.separator();
 
             if ui
-                .add_enabled(have_bank && !playing, egui::Button::new("Play"))
+                .add_enabled(have_playable && !playing, egui::Button::new("Play"))
                 .on_hover_text(if self.loop_current || self.loop_all {
                     "Play selected sample, repeating"
                 } else {
@@ -1132,7 +1676,7 @@ impl SdtPlayerApp {
             }
             if ui
                 .add_enabled(
-                    have_bank,
+                    have_playable,
                     egui::Button::new("Loop current").selected(self.loop_current),
                 )
                 .on_hover_text("Repeat the played sound effect indefinitely; Stop clears it")
@@ -1165,7 +1709,7 @@ impl SdtPlayerApp {
             }
             let mut loop_all = self.loop_all;
             if ui
-                .add_enabled(have_bank, egui::Checkbox::new(&mut loop_all, "Loop all"))
+                .add_enabled(have_playable, egui::Checkbox::new(&mut loop_all, "Loop all"))
                 .on_hover_text("Play + repeat samples while browsing; implies Auto Play; Stop clears current loop")
                 .changed()
             {
@@ -1180,17 +1724,26 @@ impl SdtPlayerApp {
                 PlayerState::Paused => ui.label("paused"),
             };
 
-            if let Some(idx) = self.current {
-                ui.label(format!("· {}", self.sample_name(idx)));
+            if self.xa_current.is_some() || self.current.is_some() {
+                ui.label(format!("· {}", self.current_name()));
 
-                let encoding = self.encoding_for(idx);
-                let total = match &self.bank {
-                    Some(bank) => bank
-                        .entries
-                        .get(idx)
-                        .map(|e| e.duration_secs(encoding))
-                        .unwrap_or(0.0),
-                    None => 0.0,
+                let total = if let Some(ch) = self.xa_current {
+                    self.xa
+                        .as_ref()
+                        .map(|x| x.channel_duration_secs(ch))
+                        .unwrap_or(0.0)
+                } else if let Some(idx) = self.current {
+                    let encoding = self.encoding_for(idx);
+                    match &self.bank {
+                        Some(bank) => bank
+                            .entries
+                            .get(idx)
+                            .map(|e| e.duration_secs(encoding))
+                            .unwrap_or(0.0),
+                        None => 0.0,
+                    }
+                } else {
+                    0.0
                 };
                 let pos = match self.state {
                     PlayerState::Stopped => 0.0,
@@ -1242,22 +1795,51 @@ impl SdtPlayerApp {
                 actions.push(Action::SetExportFormat(new_format));
             }
 
-            if ui
-                .add_enabled(
-                    have_bank && have_selected,
-                    egui::Button::new("Export selected…"),
-                )
-                .on_hover_text("Render the selected sample to WAV or MP3")
-                .clicked()
-            {
-                actions.push(Action::ExportIndividual);
-            }
-            if ui
-                .add_enabled(have_bank, egui::Button::new("Export all…"))
-                .on_hover_text("Render every sample in the bank to a folder")
-                .clicked()
-            {
-                actions.push(Action::ExportAll);
+            let have_xa = self.xa.is_some();
+            if have_bank {
+                if ui
+                    .add_enabled(have_selected, egui::Button::new("Export selected…"))
+                    .on_hover_text("Render the selected sample to WAV or MP3")
+                    .clicked()
+                {
+                    actions.push(Action::ExportIndividual);
+                }
+                if ui
+                    .button("Export all…")
+                    .on_hover_text("Render every sample in the bank to a folder")
+                    .clicked()
+                {
+                    actions.push(Action::ExportAll);
+                }
+            } else if have_xa {
+                // PS1 CD-XA stream export; stream picked here + in the list.
+                let count = self.xa.as_ref().map(|x| x.channel_count()).unwrap_or(1);
+                let max_pick = count.saturating_sub(1);
+                let mut pick = self.xa_export_stream.min(max_pick);
+                egui::ComboBox::from_id_salt("xa_export_stream_bottom")
+                    .selected_text(format!("Stream {pick}"))
+                    .show_ui(ui, |ui| {
+                        for ch in 0..count {
+                            ui.selectable_value(&mut pick, ch, format!("Stream {ch}"));
+                        }
+                    });
+                if pick != self.xa_export_stream {
+                    actions.push(Action::SetXaExportStream(pick));
+                }
+                if ui
+                    .button("Export selected…")
+                    .on_hover_text("Render the selected stream to WAV or MP3")
+                    .clicked()
+                {
+                    actions.push(Action::ExportXa(pick));
+                }
+                if ui
+                    .button("Export all…")
+                    .on_hover_text("Render every stream to a folder")
+                    .clicked()
+                {
+                    actions.push(Action::ExportXaAll);
+                }
             }
         });
 
@@ -1299,7 +1881,6 @@ impl eframe::App for SdtPlayerApp {
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         let state = SavedState {
             last_sdt: self.sdt_path.clone(),
-            raw_override: self.raw_override.clone(),
             last_dir: self.last_dir.clone(),
             volume: self.volume,
             auto_play: self.auto_play,
@@ -1329,7 +1910,7 @@ impl eframe::App for SdtPlayerApp {
                 .unwrap_or_default();
             match ext.as_str() {
                 "sdt" => actions.push(Action::OpenPath(p)),
-                "raw" => actions.push(Action::SetRawOverride(p)),
+                "xa" => actions.push(Action::OpenXaPath(p)),
                 _ => {}
             }
         }
@@ -1373,6 +1954,91 @@ impl eframe::App for SdtPlayerApp {
     }
 }
 
+/// Render XA stream `channel` to stereo WAV at `rate_out` Hz
+/// (windowed-sinc / Lanczos-3 resampling).
+pub fn render_xa_wav(
+    xa: &XaFile,
+    channel: usize,
+    out: &std::path::Path,
+    rate_out: u32,
+) -> Result<(), String> {
+    if rate_out == 0 {
+        return Err("output sample rate is 0".into());
+    }
+    let samples = xa.decode_channel(channel).map_err(|e| e.to_string())?;
+    let resampled = crate::audio::resample_stereo_lanczos(&samples, xa.sample_rate, rate_out);
+    if let Some(parent) = out.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    crate::audio::write_wav_stereo_i16(out, rate_out, &resampled).map_err(|e| e.to_string())
+}
+
+fn fmt_mmss(secs: f64) -> String {
+    let s = secs.max(0.0) as u64;
+    format!("{}:{:02}", s / 60, s % 60)
+}
+
+/// Render every XA stream in `xa` to `out_dir` in `format`.
+pub fn render_xa_all(
+    xa: &XaFile,
+    out_dir: &std::path::Path,
+    format: ExportFormat,
+) -> export::ExportReport {
+    let mut report = export::ExportReport::default();
+
+    if let Err(e) = std::fs::create_dir_all(out_dir) {
+        report
+            .failed
+            .push(format!("create {}: {e}", out_dir.display()));
+        return report;
+    }
+
+    let stem = xa
+        .path
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "xa".to_string());
+    let stem = export::sanitize_file_stem(&stem);
+    let ext = format.extension();
+    for ch in 0..xa.channel_count() {
+        let out = out_dir.join(format!("{stem}_xa_stream{ch:03}.{ext}"));
+        let name = format!("XA stream {ch}");
+        match render_xa_export(xa, ch, &out, format) {
+            Ok(()) => report.written.push(out),
+            Err(e) => report.failed.push(format!("{ch} {name}: {e}")),
+        }
+    }
+    report
+}
+
+/// Render XA stream `channel` to `format` at `out` (44.1 kHz stereo).
+pub fn render_xa_export(
+    xa: &XaFile,
+    channel: usize,
+    out: &std::path::Path,
+    format: ExportFormat,
+) -> Result<(), String> {
+    match format {
+        ExportFormat::Wav => render_xa_wav(xa, channel, out, 44_100),
+        ExportFormat::Mp3 => render_xa_mp3(xa, channel, out),
+    }
+}
+
+/// Render XA stream `channel` to MP3 by rendering a temporary WAV (44.1
+/// kHz stereo) and converting with FFmpeg + libmp3lame.
+fn render_xa_mp3(xa: &XaFile, channel: usize, out: &std::path::Path) -> Result<(), String> {
+    if let Some(parent) = out.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let tmp_dir = std::env::temp_dir().join("sdt-player-export");
+    std::fs::create_dir_all(&tmp_dir).map_err(|e| e.to_string())?;
+    let tmp_wav = tmp_dir.join(format!("xa-stream-{channel}-{}.wav", std::process::id()));
+    render_xa_wav(xa, channel, &tmp_wav, 44_100)?;
+    let result = export::convert_wav_to_mp3(&tmp_wav, out);
+    let _ = std::fs::remove_file(&tmp_wav);
+    result
+}
+
 fn sample_name_in_bank(bank: &Bank, idx: usize) -> String {
     bank.name(idx).unwrap_or_else(|| format!("Sample {idx}"))
 }
@@ -1414,16 +2080,18 @@ mod tests {
     }
 
     fn test_app(entries: Vec<SampleEntry>) -> SdtPlayerApp {
+        let encodings = entries.iter().map(sdt::detect_encoding).collect();
         SdtPlayerApp {
             egui_ctx: egui::Context::default(),
             sdt_path: None,
-            raw_override: None,
             bank: Some(Bank {
                 sdt_path: PathBuf::from("mystery.sdt"),
                 raw_path: PathBuf::new(),
                 entries,
                 raw: Vec::new(),
                 warnings: Vec::new(),
+                encodings,
+                ps1_adpcm: false,
             }),
             selected: None,
             current: None,
@@ -1431,6 +2099,9 @@ mod tests {
             overrides: Vec::new(),
             audio: None,
             audio_error: None,
+            xa: None,
+            xa_current: None,
+            xa_export_stream: 0,
             error: None,
             status: String::new(),
             filter: String::new(),
@@ -1569,5 +2240,55 @@ mod tests {
         app.apply(Action::SetLoopCurrent(false));
         assert_eq!(app.state, PlayerState::Stopped);
         assert!(!app.playing_looped);
+    }
+
+    #[test]
+    fn opening_xa_closes_bank_and_opening_bank_closes_xa() {
+        let mut app = test_app(vec![entry(0, 8000, 4, 0, 0, 0)]);
+        app.sdt_path = Some(PathBuf::from("mystery.sdt"));
+        app.xa_export_stream = 3;
+
+        // synthetic XA: one full 2,048-byte sector
+        let dir = std::env::temp_dir().join(format!("app-xa-excl-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let xa_path = dir.join("test.xa");
+        std::fs::write(&xa_path, vec![0u8; crate::xa::SECTOR_BYTES_2048]).unwrap();
+
+        app.open_xa(xa_path);
+        assert!(app.xa.is_some());
+        assert!(app.bank.is_none());
+        assert!(app.sdt_path.is_none());
+        assert!(app.current.is_none() && app.xa_current.is_none());
+        assert_eq!(app.xa_export_stream, 0);
+
+        // synthetic SDT + RAW bank
+        let sdt_path = dir.join("mystery.sdt");
+        let mut sdt = Vec::new();
+        for f in [0u32, 4, 8000, 0, 0, crate::sdt::TRAILING_SENTINEL] {
+            sdt.extend_from_slice(&f.to_le_bytes());
+        }
+        std::fs::write(&sdt_path, sdt).unwrap();
+        std::fs::write(dir.join("mystery.raw"), [0u8; 4]).unwrap();
+
+        app.open_sdt(sdt_path);
+        assert!(app.xa.is_none());
+        assert!(app.xa_current.is_none());
+        assert!(app.bank.is_some());
+    }
+
+    #[test]
+    fn render_xa_all_renders_every_stream() {
+        let mut stream = Vec::new();
+        for _ in 0..(4 * crate::xa::GROUPS_PER_SECTOR_2048) {
+            stream.extend(std::iter::repeat_n(0u8, crate::xa::GROUP_BYTES));
+        }
+        let mut xa = XaFile::from_bytes(PathBuf::from("bil.xa"), stream).unwrap();
+        xa.period = 1;
+        let out_dir = std::env::temp_dir().join(format!("xa-all-test-{}", std::process::id()));
+        let report = render_xa_all(&xa, &out_dir, ExportFormat::Wav);
+        assert_eq!(report.failed.len(), 0, "{:?}", report.failed);
+        assert_eq!(report.written.len(), xa.channel_count());
+        let first = out_dir.join("bil_xa_stream000.wav");
+        assert!(first.exists(), "first stream exists: {first:?}");
     }
 }

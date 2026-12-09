@@ -11,8 +11,10 @@
 mod app;
 mod audio;
 mod export;
+mod icon;
 mod names;
 mod sdt;
+mod xa;
 
 use std::path::{Path, PathBuf};
 
@@ -39,6 +41,20 @@ fn main() -> eframe::Result {
                 std::process::exit(2);
             }
         }
+    }
+
+    if let Some(i) = args.iter().position(|a| a == "--render-xa") {
+        let (Some(path), Some(channel), Some(out)) =
+            (args.get(i + 1), args.get(i + 2), args.get(i + 3))
+        else {
+            eprintln!("error: --render-xa requires FILE.XA CHANNEL OUT.wav");
+            std::process::exit(2);
+        };
+        let rate_out = args
+            .get(i + 4)
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(44_100);
+        return cli_render_xa(Path::new(path), channel, Path::new(out), rate_out);
     }
 
     if let Some(i) = args.iter().position(|a| a == "--render-wav") {
@@ -74,13 +90,17 @@ fn print_help() {
            sdt-player --list FILE.sdt               List samples and exit\n\
            sdt-player --render-wav FILE.sdt ID OUT.wav\n\
                                                     Render sample ID to WAV and exit\n\
+           sdt-player --render-xa FILE.XA CHANNEL OUT.wav\n\
+                                                    Render XA stream CHANNEL to stereo WAV (44.1 kHz)\n\
            sdt-player --scan DIR                    Show SDT files + accompanying RAW check\n\
            sdt-player --version                     Print version\n\
            sdt-player --help                        Show this help\n\n\
          GTA2 banks: Documents/GTA2/data/audio/{{bil,ste,wil,fstyle}}.sdt\n\
          Format: 24-byte LE records {{offset,size,rate,loop_start,loop_end,0xFFFFFFFF}};\n\
          RAW = concatenated 16-bit signed PCM mono; unsigned 8-bit for GTA2\n\
-         cop-radio samples at 5500 Hz.",
+         cop-radio samples at 5500 Hz. PS1 (PlayStation) banks: same SDT\n\
+         index, SPU-ADPCM data (auto-detected); optional XA-ADPCM streamed\n\
+         audio (.XA) next to the bank; BIL/STE/WIL.",
         env!("CARGO_PKG_VERSION")
     );
 }
@@ -104,6 +124,7 @@ fn egui_viewport() -> eframe::egui::ViewportBuilder {
         .with_inner_size([1200.0, 760.0])
         .with_min_inner_size([900.0, 560.0])
         .with_title("SDT Player")
+        .with_icon(icon::app_icon())
 }
 
 fn cli_list(path: &Path) -> eframe::Result {
@@ -127,7 +148,7 @@ fn cli_list(path: &Path) -> eframe::Result {
                 "id", "name", "rate", "bytes", "dur(s)", "enc", "offset", "loop_start", "loop_end"
             );
             for e in &bank.entries {
-                let enc = sdt::detect_encoding(e);
+                let enc = bank.encoding(e.index);
                 let name = bank
                     .name(e.index)
                     .unwrap_or_else(|| format!("Sample {}", e.index));
@@ -169,6 +190,43 @@ fn truncate(s: &str, max: usize) -> String {
     }
 }
 
+fn cli_render_xa(path: &Path, channel: &str, out: &Path, rate_out: u32) -> eframe::Result {
+    let ch: usize = match channel.parse() {
+        Ok(v) => v,
+        Err(_) => {
+            eprintln!("error: XA stream {channel:?} is not a number");
+            std::process::exit(2);
+        }
+    };
+    let result = (|| -> Result<(), String> {
+        let xa = crate::xa::XaFile::open(path).map_err(|e| e.to_string())?;
+        let count = xa.channel_count();
+        if ch >= count {
+            return Err(format!("XA stream {ch} out of range ({count} streams)"));
+        }
+        app::render_xa_wav(&xa, ch, out, rate_out)?;
+        println!(
+            "rendered XA stream {ch}/{count} -> {} (stereo, {} Hz, {:.1}s source @ {} Hz; {} total streams; period {}; {}-byte sectors, {} groups/sector; bridge_gaps={}; file {})",
+            out.display(),
+            rate_out,
+            xa.channel_duration_secs(ch),
+            xa.sample_rate,
+            count,
+            xa.period,
+            xa.sector_bytes,
+            xa.groups_per_sector,
+            xa.bridge_gaps,
+            path.display()
+        );
+        Ok(())
+    })();
+    if let Err(e) = result {
+        eprintln!("error: {e}");
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
 fn cli_render_wav(path: &Path, id: &str, out: &Path) -> eframe::Result {
     let idx: usize = match id.parse() {
         Ok(v) => v,
@@ -184,7 +242,7 @@ fn cli_render_wav(path: &Path, id: &str, out: &Path) -> eframe::Result {
             .entries
             .get(idx)
             .ok_or_else(|| format!("no sample with id {idx} (bank has {})", bank.len()))?;
-        let encoding = sdt::detect_encoding(entry);
+        let encoding = bank.encoding(idx);
         let samples = sdt::decode_bank_sample(&bank, idx, encoding).map_err(|e| e.to_string())?;
         let rate = entry.sample_rate;
         if rate == 0 {
