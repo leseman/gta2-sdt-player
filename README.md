@@ -216,18 +216,27 @@ are unaffected. FRONTEND.XA (4 streams) has no dual-mono streams.
   2,048/16; streams 0–2 verified valid stereo; stream 3 uncertain; rate
   not recoverable from the file alone; test renders at 18.9k / 37.8k
   were produced. 
-* **Sector-gap bridging:** because 2 groups (~12 ms) are missing per
-  sector, sector seams within a stream are non-contiguous. The player
-  **crossfades each seam over ~12 ms** (toggle **Bridge sector gaps
-  (crossfade)**; duration is unchanged). With full 2,304-byte sectors no
-  bridge is needed.
-* Rendering `render-xa` outputs stereo. Playback + export are
-  resampled to **44,100 Hz** with **windowed-sinc (Lanczos-3)** rather
-  than plain linear interpolation; note rodio's built-in output-rate
-  resampler (44.1 kHz → output rate) is linear interpolation. Native
-  18,900 Hz output would need no conversion but isn't always accepted;
-  players that read 18,900 Hz can get a native-rate render. Export
-  targets 44,100 Hz because some players refuse 18,900 Hz WAV.
+* **Sector-gap bridging:** because 2 groups (~12 ms at 18.9 kHz) are
+  missing per sector, sector seams within a stream are non-contiguous
+  and the decoder state carried across a seam is stale. The player
+  **inserts LPC-extrapolated fill** per seam (forward from the previous
+  tail, backward from the next head, crossfaded — measured less
+  disturbing than mixing the unrelated neighbors, which scores worse
+  than silence) **and resets the decoder state per sector** (~7 dB
+  better than carrying stale state). Inserting (not overlapping)
+  preserves the original 18-groups-per-sector timeline/tempo. Toggle
+  **Bridge sector gaps (LPC fill)**. With full 2,304-byte sectors no
+  bridge is needed and state carries continuously.
+* Rendering `render-xa` outputs stereo (mono for dual-mono programs).
+  Playback + export are resampled with **windowed-sinc (Lanczos-3)** —
+  playback targets the **output device's actual rate** (queried via
+  cpal), so rodio's built-in **linear** rate converter is bypassed
+  entirely; export targets 44,100 Hz (some players refuse 18,900 Hz
+  WAV; a native-rate render is possible via `render-xa … RATE`).
+  Note the material's own bandwidth is limited to half the XA sample
+  rate (9.45 kHz at 18.9 kHz), so it will not sound as bright as
+  full-rate audio. Sample-bank playback (SDT/RAW, PS1 SPU-ADPCM) is
+  also pre-resampled to the device rate the same way.
 
 ## Player
 

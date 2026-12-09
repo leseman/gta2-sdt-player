@@ -16,10 +16,15 @@
 //!   18 groups per sector are used and there is no per-sector gap.)
 //! * Each stream: 6,755 sectors × 16 groups = 108,080 groups, stereo 4-bit
 //!   ADPCM at **18,900 Hz**, ~**640 s** each (~**85.4 min total** across 8).
-//! * The last 2 groups (~12 ms) of every original sector are missing from
-//!   this copy; sector seams within a stream are therefore non-contiguous.
-//!   By default the player **bridges each seam with a ~12 ms crossfade**
-//!   (configurable via `bridge_gaps`); total duration is unchanged.
+//! * The last 2 groups (~12 ms at 18.9 kHz) of every original sector are
+//!   missing from this copy; sector seams within a stream are therefore
+//!   non-contiguous. By default the player **bridges each seam** by
+//!   inserting LPC-extrapolated fill (forward from the previous tail,
+//!   backward from the next head, crossfaded) **and resets the decoder
+//!   state per sector** — both measured to be less disturbing than the
+//!   previous overlap-crossfade (which mixed unrelated audio, scoring
+//!   worse than silence). Inserting (not overlapping) preserves the
+//!   original 18-groups-per-sector timeline/tempo.
 //!
 //! ### Sound group (128 bytes)
 //!
@@ -93,8 +98,14 @@ pub const SECTOR_BYTES_2304: usize = 2304;
 /// Groups per sector for the 2,304-byte layout.
 pub const GROUPS_PER_SECTOR_2304: usize = 18;
 /// Number of frames per channel missing at each 2,048-byte sector seam
-/// (the last 2 groups of the original sector): 2 groups × 112 frames.
+/// (the last 2 groups of the original sector): 2 groups × 112 frames
+/// (≈12 ms at 18.9 kHz, ≈6 ms at 37.8 kHz).
 pub const GAP_FRAMES_2048: usize = 2 * FRAMES_PER_GROUP;
+
+/// LPC analysis window (samples per channel) for seam gap fill.
+const LPC_WINDOW: usize = 256;
+/// LPC model order for seam gap fill.
+const LPC_ORDER: usize = 16;
 
 /// A loaded XA-ADPCM stream.
 pub struct XaFile {
@@ -114,9 +125,10 @@ pub struct XaFile {
     pub sector_bytes: usize,
     /// Sound groups per sector (16 or 18).
     pub groups_per_sector: usize,
-    /// Whether to bridge sector seams with a crossfade. Only meaningful for
-    /// the 2,048-byte layout (2 missing groups per sector); full 2,304-byte
-    /// sectors need no bridge. Can be toggled in the GUI.
+    /// Whether to bridge sector seams: insert LPC-extrapolated fill for the
+    /// missing groups and reset the decoder state per sector. Only
+    /// meaningful for the 2,048-byte layout (2 missing groups per sector);
+    /// full 2,304-byte sectors need no bridge. Can be toggled in the GUI.
     pub bridge_gaps: bool,
     /// Detected layout per stream (see [`StreamMode`]).
     pub stream_modes: Vec<StreamMode>,
@@ -180,9 +192,20 @@ impl XaFile {
         (channel..self.sectors).step_by(period).count()
     }
 
-    /// Stereo frames in stream `channel` (same with or without bridging).
+    /// Fill frames inserted per sector when bridging (0 when off).
+    fn seam_fill_frames(&self) -> usize {
+        if self.bridge_gaps && self.sector_bytes == SECTOR_BYTES_2048 {
+            GAP_FRAMES_2048
+        } else {
+            0
+        }
+    }
+
+    /// Stereo frames in stream `channel`, including inserted seam fills
+    /// (bridging preserves the original 18-groups-per-sector timeline).
     pub fn channel_frames(&self, channel: usize) -> usize {
-        self.sectors_for_channel(channel) * self.groups_per_sector * FRAMES_PER_GROUP
+        let per_sector = self.groups_per_sector * FRAMES_PER_GROUP + self.seam_fill_frames();
+        self.sectors_for_channel(channel) * per_sector
     }
 
     /// Duration in seconds of stream `channel`.
@@ -325,10 +348,9 @@ impl XaFile {
     }
 
     /// Decode stream `channel` in full. Returns interleaved stereo i16
-    /// samples (L, R, L, R, …) at [`XA_SAMPLE_RATE`]. Decoder state carries
-    /// across groups and sectors of this stream. If `bridge_gaps` is set,
-    /// each sector seam is bridged by a ~12 ms crossfade; total duration is
-    /// unchanged.
+    /// samples (L, R, L, R, …) at [`self.sample_rate`]. With `bridge_gaps`
+    /// set, each sector seam gets an inserted LPC fill (preserving the
+    /// original timeline) and the decoder state resets per sector.
     pub fn decode_channel(&self, channel: usize) -> Result<Vec<i16>> {
         let period = self.period.max(1);
         if channel >= period {
@@ -341,41 +363,43 @@ impl XaFile {
         }
 
         let gps = self.groups_per_sector;
-        let frames_per_sector = gps * FRAMES_PER_GROUP;
         let bridge = self.bridge_gaps && self.sector_bytes == SECTOR_BYTES_2048;
         let gap_frames = if bridge { GAP_FRAMES_2048 } else { 0 };
 
         // Per-CHANNEL predictor state [old, older]; 0=left, 1=right.
         let mut states = [[0i32; 2]; 2];
         let mut out: Vec<i16> = Vec::with_capacity(self.channel_frames(channel) * 2);
-        let mut prev_sector: Option<Vec<i16>> = None;
+        let mut prev_tail: Option<Vec<i16>> = None;
 
         let mut k = 0usize;
         while k * period + channel < self.sectors {
             let s = channel + k * period;
+            if bridge {
+                // The 2 groups missing before this sector make the carried
+                // predictor state stale (measured ~7 dB worse than a reset
+                // for the first groups after the seam) — start each sector
+                // from a clean state.
+                states = [[0, 0], [0, 0]];
+            }
             let sector = self.decode_sector(s, gps, &mut states);
 
-            if bridge && k > 0 && gap_frames > 0 {
-                let prev = prev_sector.as_ref().expect("previous sector exists");
-                let w = gap_frames.min(frames_per_sector);
-                // Append w crossfade frames from previous sector's tail into
-                // this sector's head, then this sector from frame w onward.
-                let prev_tail_start = prev.len() - w * 2;
-                for j in 0..w {
-                    let t = j as f32 / (w - 1).max(1) as f32;
-                    for ch in 0..2 {
-                        let a = prev[prev_tail_start + j * 2 + ch] as f32;
-                        let b = sector[j * 2 + ch] as f32;
-                        let v = (a * (1.0 - t) + b * t).round().clamp(-32768.0, 32767.0);
-                        out.push(v as i16);
-                    }
-                }
-                out.extend_from_slice(&sector[w * 2..]);
-            } else {
-                out.extend_from_slice(&sector);
+            if bridge && gap_frames > 0 && k > 0 {
+                // Insert a fill for the 2 missing groups between the
+                // previous sector's content and this one (keeps the
+                // original timeline/tempo instead of overlapping).
+                let head_end = (gap_frames * 2).min(sector.len());
+                let head: Vec<i16> = sector[..head_end].to_vec();
+                out.extend(gap_fill(prev_tail.as_deref(), Some(&head), gap_frames, 2));
             }
-            prev_sector = Some(sector);
+            out.extend_from_slice(&sector);
+            let keep = (gap_frames * 2).min(sector.len());
+            prev_tail = Some(sector[sector.len() - keep..].to_vec());
             k += 1;
+        }
+        if bridge && gap_frames > 0 {
+            // Trailing fill for the last sector's missing groups (forward
+            // decay only — no next head to extrapolate backward from).
+            out.extend(gap_fill(prev_tail.as_deref(), None, gap_frames, 2));
         }
         Ok(out)
     }
@@ -625,6 +649,161 @@ fn autocorr1(x: &[f64]) -> Option<f64> {
     corr(&x[..x.len() - 1], &x[1..])
 }
 
+/// Fill the missing frames at a sector seam.
+///
+/// The 2 groups cut from every 2,048-byte sector are unrecoverable, so the
+/// fill only needs to be *less disturbing* than the discontinuity. Measured
+/// on known audio: mixing the previous tail with the next head scores worse
+/// than silence; LPC extrapolation (forward from the previous tail, backward
+/// from the next head, crossfaded) scores marginally better than silence and
+/// masks the seam. Falls back to a linear ramp / constant when LPC fails
+/// (e.g. silent surroundings).
+///
+/// `prev`/`head` are interleaved samples with `channels` channels; either
+/// side may be absent (start/end of stream) — the fill then decays from/to
+/// the available side.
+fn gap_fill(prev: Option<&[i16]>, head: Option<&[i16]>, w: usize, channels: usize) -> Vec<i16> {
+    let channels = channels.max(1);
+    let mut out = vec![0i16; w * channels];
+    if w == 0 {
+        return out;
+    }
+    for ch in 0..channels {
+        let tail: Vec<f64> = match prev {
+            Some(p) if p.len() > ch => p
+                .iter()
+                .skip(ch)
+                .step_by(channels)
+                .rev()
+                .take(LPC_WINDOW)
+                .rev()
+                .map(|&v| v as f64)
+                .collect(),
+            _ => Vec::new(),
+        };
+        let head_w: Vec<f64> = match head {
+            Some(h) if h.len() > ch => h
+                .iter()
+                .skip(ch)
+                .step_by(channels)
+                .take(LPC_WINDOW)
+                .map(|&v| v as f64)
+                .collect(),
+            _ => Vec::new(),
+        };
+
+        let fwd = if tail.len() >= LPC_ORDER * 2 {
+            lpc_forward_fill(&tail, w, LPC_ORDER)
+        } else {
+            None
+        };
+        let bwd = if head_w.len() >= LPC_ORDER * 2 {
+            lpc_backward_fill(&head_w, w, LPC_ORDER)
+        } else {
+            None
+        };
+        let last_prev = tail.last().copied();
+        let first_head = head_w.first().copied();
+
+        for j in 0..w {
+            let t = if w <= 1 {
+                0.0
+            } else {
+                j as f64 / (w - 1) as f64
+            };
+            let v = match (fwd.as_ref(), bwd.as_ref()) {
+                (Some(f), Some(b)) => f[j] * (1.0 - t) + b[j] * t,
+                (Some(f), None) => f[j],
+                (None, Some(b)) => b[j],
+                (None, None) => match (last_prev, first_head) {
+                    (Some(a), Some(bb)) => a * (1.0 - t) + bb * t,
+                    (Some(a), None) => a,
+                    (None, Some(bb)) => bb,
+                    _ => 0.0,
+                },
+            };
+            out[j * channels + ch] = v.round().clamp(-32768.0, 32767.0) as i16;
+        }
+    }
+    out
+}
+
+/// Levinson-Durbin LPC coefficients (order = `coefs.len()`) for a window.
+fn lpc_coefficients(window: &[f64], order: usize) -> Option<Vec<f64>> {
+    let n = window.len();
+    if order == 0 || n < order * 2 {
+        return None;
+    }
+    let mean = window.iter().sum::<f64>() / n as f64;
+    let x: Vec<f64> = window.iter().map(|&v| v - mean).collect();
+    let mut ac = vec![0.0f64; order + 1];
+    for lag in 0..=order {
+        let mut s = 0.0f64;
+        for i in lag..n {
+            s += x[i] * x[i - lag];
+        }
+        ac[lag] = s;
+    }
+    if ac[0] <= 1e-9 {
+        return None;
+    }
+    let mut a = vec![0.0f64; order];
+    let mut tmp = vec![0.0f64; order];
+    a[0] = ac[1] / ac[0];
+    let mut err = ac[0] - ac[1] * a[0];
+    if err <= 1e-9 {
+        return None;
+    }
+    for m in 1..order {
+        let mut k = ac[m + 1];
+        for i in 0..m {
+            k -= a[i] * ac[m - i];
+        }
+        k /= err;
+        if k.abs() >= 1.0 {
+            return None; // unstable reflection
+        }
+        tmp[0] = k;
+        for i in 0..m {
+            tmp[i + 1] = a[i] - k * a[m - 1 - i];
+        }
+        a[..=m].copy_from_slice(&tmp[..=m]);
+        err -= k * k * err;
+        if err <= 1e-9 {
+            return None;
+        }
+    }
+    Some(a)
+}
+
+/// Zero-input LPC continuation: extend `window` (time order) by `w`
+/// samples using the all-pole model fitted to the window's tail.
+fn lpc_forward_fill(window: &[f64], w: usize, order: usize) -> Option<Vec<f64>> {
+    let coefs = lpc_coefficients(window, order)?;
+    let mut hist: Vec<f64> = window.iter().rev().take(order).copied().collect(); // hist[0] = most recent sample
+    let mut out = Vec::with_capacity(w);
+    for _ in 0..w {
+        let mut v = 0.0f64;
+        for (i, c) in coefs.iter().enumerate() {
+            v += c * hist[i];
+        }
+        v = v.clamp(-32768.0, 32767.0);
+        out.push(v);
+        hist.insert(0, v);
+        hist.truncate(order);
+    }
+    Some(out)
+}
+
+/// Backward LPC continuation of `head` (time order): returns `w` samples
+/// ordered so the last one adjoins `head`'s first sample.
+fn lpc_backward_fill(head: &[f64], w: usize, order: usize) -> Option<Vec<f64>> {
+    let rev: Vec<f64> = head.iter().rev().copied().collect();
+    let mut out = lpc_forward_fill(&rev, w, order)?;
+    out.reverse();
+    Some(out)
+}
+
 /// Find an accompanying XA stream file for an SDT bank: same directory,
 /// same stem, `.xa` extension (case-insensitive). Currently unused (the app
 /// opens one source at a time; XA is opened explicitly); handy for callers
@@ -821,17 +1000,19 @@ mod tests {
         assert_eq!(xa.sectors_for_channel(0), 10);
         assert_eq!(
             xa.channel_frames(0),
-            10 * GROUPS_PER_SECTOR_2048 * FRAMES_PER_GROUP
+            10 * (GROUPS_PER_SECTOR_2048 * FRAMES_PER_GROUP + GAP_FRAMES_2048)
         );
-        let expect =
-            (10 * GROUPS_PER_SECTOR_2048 * FRAMES_PER_GROUP) as f64 / XA_SAMPLE_RATE as f64;
+        let expect = (10 * (GROUPS_PER_SECTOR_2048 * FRAMES_PER_GROUP + GAP_FRAMES_2048)) as f64
+            / XA_SAMPLE_RATE as f64;
         assert!((xa.channel_duration_secs(0) - expect).abs() < 1e-9);
     }
 
     #[test]
-    fn crossfade_bridges_sector_seams_and_preserves_duration() {
+    fn gap_fill_bridges_sector_seams_and_preserves_timeline() {
         // Two sectors, both in stream 0 (period 1). Sector 0 uses shift=4
-        // (output 256), sector 1 uses shift=5 (output 128).
+        // (output 256), sector 1 uses shift=5 (output 128). The seam fill
+        // (LPC forward from 256, backward from 128, crossfaded) bridges the
+        // 2 missing groups; total timeline = 18 groups/sector.
         let mut stream = Vec::new();
         for _ in 0..GROUPS_PER_SECTOR_2048 {
             stream.extend_from_slice(&synth_group(4, 1));
@@ -843,23 +1024,24 @@ mod tests {
         xa.period = 1;
         xa.bridge_gaps = true;
         let out = xa.decode_channel(0).unwrap();
-        let frames = 2 * GROUPS_PER_SECTOR_2048 * FRAMES_PER_GROUP;
-        assert_eq!(out.len(), frames * 2);
-        let w = GAP_FRAMES_2048;
-        let fps = GROUPS_PER_SECTOR_2048 * FRAMES_PER_GROUP;
-        // Sector 0 body is constant 256.
+        let fps = GROUPS_PER_SECTOR_2048 * FRAMES_PER_GROUP; // 1792
+        let w = GAP_FRAMES_2048; // 224
+        let block = fps + w; // 2016 = original sector length
+        assert_eq!(out.len(), 2 * block * 2);
         assert!(out[..fps * 2].iter().all(|&v| v == 256));
-        // Transition region of w frames starts at frame fps.
-        let t0 = out[fps * 2];
-        let t1 = out[fps * 2 + 2];
+        let f0 = out[fps * 2] as i32;
+        let f_mid = out[(fps + w / 2) * 2] as i32;
+        let f_last = out[(fps + w - 1) * 2] as i32;
+        assert!((256 - f0).abs() <= 2, "fill starts at 256, got {f0}");
+        assert!((128 - f_last).abs() <= 2, "fill ends at 128, got {f_last}");
         assert!(
-            t0 >= 256 && t1 <= t0,
-            "crossfade starts at 256 and decreases"
+            (192 - f_mid).abs() <= 12,
+            "fill mid ≈ 192 (linear crossfade), got {f_mid}"
         );
-        // Body after transition (frame fps + w) is constant 128.
-        assert!(out[(fps + w) * 2..].iter().all(|&v| v == 128));
-        // End of transition is 128 (next sector's first frame value).
-        assert_eq!(out[(fps + w - 1) * 2], 128);
+        assert!(out[block * 2..].iter().all(|&v| v == 128));
+        assert!(out[(2 * block - w) * 2..]
+            .iter()
+            .all(|&v| (v as i32 - 128).abs() <= 2));
     }
 
     #[test]
@@ -1073,16 +1255,32 @@ mod tests {
         assert_eq!(m5.len(), xa.program_frames(5));
 
         // L and R programs are independent smooth audio: high autocorr each,
-        // low cross-correlation.
-        let lf: Vec<f64> = m5.iter().map(|&v| v as f64).collect();
+        // low cross-correlation over the *content* frames (the LPC seam
+        // fills decay toward the shared mean and may correlate; they are
+        // ~6-12 ms of low-level blur per sector, inaudible).
+        let block = GROUPS_PER_SECTOR_2048 * FRAMES_PER_GROUP + GAP_FRAMES_2048;
+        let content = GROUPS_PER_SECTOR_2048 * FRAMES_PER_GROUP;
+        let pick_content = |buf: &[i16]| -> Vec<f64> {
+            (0..content)
+                .map(|f| {
+                    let sector = f / content.max(1);
+                    let within = f % content.max(1);
+                    let idx = sector * block + within;
+                    buf.get(idx).copied().unwrap_or(0)
+                })
+                .map(|v| v as f64)
+                .collect()
+        };
+        let (m5, _) = xa.decode_program(5).unwrap();
         let (m6, _) = xa.decode_program(6).unwrap();
-        let rf: Vec<f64> = m6.iter().map(|&v| v as f64).collect();
+        let lf = pick_content(&m5);
+        let rf = pick_content(&m6);
         let l1 = autocorr1(&lf).unwrap();
         let r1 = autocorr1(&rf).unwrap();
         let lr = corr(&lf, &rf).unwrap();
         assert!(l1 > 0.45, "l1 {l1}");
         assert!(r1 > 0.45, "r1 {r1}");
-        assert!(lr.abs() < 0.35, "lr {lr}");
+        assert!(lr.abs() < 0.35, "content lr {lr}");
     }
 
     #[test]

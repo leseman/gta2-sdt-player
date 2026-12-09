@@ -7,18 +7,26 @@ use std::time::Duration;
 pub struct AudioOut {
     _sink: rodio::MixerDeviceSink,
     player: rodio::Player,
+    output_rate: u32,
 }
 
 impl AudioOut {
     pub fn open() -> Result<Self, String> {
-        let mut sink =
+        let (mut sink, output_rate) =
             open_output_sink().map_err(|e| format!("could not open audio output device: {e}"))?;
         sink.log_on_drop(false); // don't print shutdown noise
         let player = rodio::Player::connect_new(sink.mixer());
         Ok(Self {
             _sink: sink,
             player,
+            output_rate,
         })
+    }
+
+    /// The output stream's sample rate (Hz). Pre-resampling sources to this
+    /// rate lets rodio skip its built-in linear rate conversion.
+    pub fn output_rate(&self) -> u32 {
+        self.output_rate
     }
 
     /// Replace whatever is queued with `samples` (mono f32, -1.0..=1.0) at
@@ -36,6 +44,7 @@ impl AudioOut {
 
     /// Like [`play_mono`](Self::play_mono), but repeat the source forever
     /// when `looped` is set. Stop / replacement clears the loop.
+    #[allow(dead_code)] // kept for parity with play_mono; app uses play_i16_with_loop
     pub fn play_mono_with_loop(
         &self,
         samples: Vec<f32>,
@@ -374,7 +383,8 @@ mod device_tests {
 /// `Fixed` sizes clamped to the device's supported range, other supported
 /// stream configs, and other output devices, before falling back to rodio's
 /// `open_default_sink`. All errors are preserved.
-pub fn open_output_sink() -> Result<rodio::MixerDeviceSink, String> {
+/// Open a robust output sink; returns the sink and its sample rate (Hz).
+pub fn open_output_sink() -> Result<(rodio::MixerDeviceSink, u32), String> {
     use rodio::cpal::traits::HostTrait;
     use rodio::cpal::{BufferSize, SupportedBufferSize};
     use rodio::DeviceTrait;
@@ -383,7 +393,14 @@ pub fn open_output_sink() -> Result<rodio::MixerDeviceSink, String> {
         device: &rodio::Device,
         buffer_size: BufferSize,
         supported: Option<&rodio::SupportedStreamConfig>,
-    ) -> Result<rodio::MixerDeviceSink, String> {
+    ) -> Result<(rodio::MixerDeviceSink, u32), String> {
+        let rate = match supported {
+            Some(sc) => sc.sample_rate(),
+            None => device
+                .default_output_config()
+                .map(|c| c.sample_rate())
+                .unwrap_or(44_100),
+        };
         let mut builder =
             rodio::DeviceSinkBuilder::from_device(device.clone()).map_err(|e| format!("{e:?}"))?;
         if let Some(sc) = supported {
@@ -393,7 +410,7 @@ pub fn open_output_sink() -> Result<rodio::MixerDeviceSink, String> {
             .with_buffer_size(buffer_size)
             .open_stream()
             .map_err(|e| format!("{e:?}"))?;
-        Ok(sink)
+        Ok((sink, rate))
     }
 
     fn buffer_size_candidates(device: &rodio::Device) -> Vec<BufferSize> {
@@ -433,9 +450,9 @@ pub fn open_output_sink() -> Result<rodio::MixerDeviceSink, String> {
     if let Some(device) = host.default_output_device() {
         for buf in buffer_size_candidates(&device) {
             match try_open(&device, buf, None) {
-                Ok(mut sink) => {
+                Ok((mut sink, rate)) => {
                     sink.log_on_drop(false);
-                    return Ok(sink);
+                    return Ok((sink, rate));
                 }
                 Err(e) => errors.push(format!("default buffer {buf:?}: {e}")),
             }
@@ -445,9 +462,9 @@ pub fn open_output_sink() -> Result<rodio::MixerDeviceSink, String> {
             Ok(configs) => {
                 for sc in configs {
                     match try_open(&device, BufferSize::Default, Some(&sc)) {
-                        Ok(mut sink) => {
+                        Ok((mut sink, rate)) => {
                             sink.log_on_drop(false);
-                            return Ok(sink);
+                            return Ok((sink, rate));
                         }
                         Err(e) => errors.push(format!("default supported-config {sc:?}: {e}")),
                     }
@@ -464,16 +481,16 @@ pub fn open_output_sink() -> Result<rodio::MixerDeviceSink, String> {
         for device in devices {
             // BufferSize::Default first; then a clamped 512 if possible.
             match try_open(&device, BufferSize::Default, None) {
-                Ok(mut sink) => {
+                Ok((mut sink, rate)) => {
                     sink.log_on_drop(false);
-                    return Ok(sink);
+                    return Ok((sink, rate));
                 }
                 Err(e) => errors.push(format!("other device buffer Default: {e}")),
             }
             match try_open(&device, BufferSize::Fixed(512), None) {
-                Ok(mut sink) => {
+                Ok((mut sink, rate)) => {
                     sink.log_on_drop(false);
-                    return Ok(sink);
+                    return Ok((sink, rate));
                 }
                 Err(e) => errors.push(format!("other device buffer Fixed(512): {e}")),
             }
@@ -481,9 +498,9 @@ pub fn open_output_sink() -> Result<rodio::MixerDeviceSink, String> {
                 // Only try a bounded number of configs per device.
                 for sc in configs.take(8) {
                     match try_open(&device, BufferSize::Default, Some(&sc)) {
-                        Ok(mut sink) => {
+                        Ok((mut sink, rate)) => {
                             sink.log_on_drop(false);
-                            return Ok(sink);
+                            return Ok((sink, rate));
                         }
                         Err(e) => errors.push(format!("other device supported-config: {e}")),
                     }
@@ -496,7 +513,8 @@ pub fn open_output_sink() -> Result<rodio::MixerDeviceSink, String> {
     match rodio::DeviceSinkBuilder::open_default_sink() {
         Ok(mut sink) => {
             sink.log_on_drop(false);
-            Ok(sink)
+            // Rate unknown here; rodio's own conversion applies.
+            Ok((sink, 44_100))
         }
         Err(e) => {
             errors.push(format!("rodio open_default_sink: {e:?}"));

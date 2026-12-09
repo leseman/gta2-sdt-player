@@ -750,8 +750,24 @@ impl SdtPlayerApp {
         }
 
         let looped = self.loop_current || self.loop_all;
+        // Pre-resample to the output device's rate with Lanczos so rodio's
+        // built-in linear converter (which dulls high frequencies) is
+        // bypassed entirely.
         let result = match &self.audio {
-            Some(audio) => audio.play_mono_with_loop(samples, rate, self.volume, looped),
+            Some(audio) => {
+                let out_rate = audio.output_rate();
+                let pcm: Vec<i16> = samples
+                    .iter()
+                    .map(|&s| ((s.clamp(-1.0, 1.0)) * 32768.0).round() as i16)
+                    .collect();
+                let resampled = if rate == out_rate {
+                    pcm
+                } else {
+                    crate::audio::resample_lanczos(&pcm, 1, rate, out_rate)
+                };
+                let shared: std::sync::Arc<[i16]> = resampled.into();
+                audio.play_i16_with_loop(shared, 1, out_rate, self.volume, looped)
+            }
             None => return,
         };
 
@@ -808,15 +824,6 @@ impl SdtPlayerApp {
             self.status = format!("{name}: empty / placeholder stream");
             return;
         }
-        // Better-than-linear resampling up front; rodio would otherwise
-        // linearly resample native rate to the output rate itself.
-        let play_rate = 44_100u32;
-        let shared: std::sync::Arc<[i16]> = if rate == play_rate {
-            samples.into()
-        } else {
-            crate::audio::resample_lanczos(&samples, channels, rate, play_rate).into()
-        };
-
         // Open audio device lazily.
         if self.audio.is_none() {
             match AudioOut::open() {
@@ -832,6 +839,20 @@ impl SdtPlayerApp {
                 }
             }
         }
+
+        // Pre-resample to the output device's rate with Lanczos so rodio's
+        // built-in linear converter (which dulls high frequencies) is
+        // bypassed entirely.
+        let play_rate = self
+            .audio
+            .as_ref()
+            .map(|a| a.output_rate())
+            .unwrap_or(44_100);
+        let shared: std::sync::Arc<[i16]> = if rate == play_rate {
+            samples.into()
+        } else {
+            crate::audio::resample_lanczos(&samples, channels, rate, play_rate).into()
+        };
 
         let looped = self.loop_current || self.loop_all;
         let result = match &self.audio {
@@ -1565,9 +1586,9 @@ impl SdtPlayerApp {
         if xa.sector_bytes == crate::xa::SECTOR_BYTES_2048 {
             let mut bridge = xa.bridge_gaps;
             if ui
-                .checkbox(&mut bridge, "Bridge sector gaps (crossfade)")
+                .checkbox(&mut bridge, "Bridge sector gaps (LPC fill)")
                 .on_hover_text(
-                    "The last 2 groups (~12 ms) of every sector are missing; crossfade each seam",
+                    "The last 2 groups of every sector are missing; fill each seam with LPC extrapolation and reset the decoder state per sector",
                 )
                 .changed()
             {
@@ -1575,7 +1596,7 @@ impl SdtPlayerApp {
             }
             ui.label(
                 egui::RichText::new(
-                    "Sector seams are non-contiguous; crossfade hides the ~12 ms hole.",
+                    "Sector seams are non-contiguous; the fill masks the ~6-12 ms hole (unrecoverable).",
                 )
                 .small()
                 .weak(),
