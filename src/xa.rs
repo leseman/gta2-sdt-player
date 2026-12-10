@@ -18,13 +18,16 @@
 //!   ADPCM at **18,900 Hz**, ~**640 s** each (~**85.4 min total** across 8).
 //! * The last 2 groups (~12 ms at 18.9 kHz) of every original sector are
 //!   missing from this copy; sector seams within a stream are therefore
-//!   non-contiguous. By default the player **bridges each seam** by
-//!   inserting LPC-extrapolated fill (forward from the previous tail,
-//!   backward from the next head, crossfaded) **and resets the decoder
-//!   state per sector** — both measured to be less disturbing than the
-//!   previous overlap-crossfade (which mixed unrelated audio, scoring
-//!   worse than silence). Inserting (not overlapping) preserves the
-//!   original 18-groups-per-sector timeline/tempo.
+//!   non-contiguous. The player offers three seam strategies
+//!   ([`BridgeMode`]):
+//!   * **Overlap** (default) — crossfade the previous sector's tail with
+//!     the next sector's head. Sounds smooth (continuous energy) but drops
+//!     the 2 overlapping groups, so playback runs ~12% fast.
+//!   * **LPC fill** — insert an LPC-extrapolated fill (forward from the
+//!     previous tail, backward from the next head, crossfaded) and reset
+//!     the decoder state per sector. Keeps the original timeline, but the
+//!     decaying fill is audible as a small dip ~10 times per second.
+//!   * **Off** — raw sectors (audible click at every seam).
 //!
 //! ### Sound group (128 bytes)
 //!
@@ -89,6 +92,55 @@ pub enum StreamMode {
     /// Two independent mono programs: side 0 = L, side 1 = R.
     DualMono,
 }
+
+/// How the missing 2 groups at every sector seam are handled (2,048-byte
+/// layout only; the 2,304-byte layout is gap-free and ignores this).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BridgeMode {
+    /// No seam treatment at all: sectors are concatenated exactly as
+    /// decoded (decoder state carries across the seam). The seam stays an
+    /// audible click; the audio keeps the raw 16-groups-per-sector length.
+    Off,
+    /// **Overlap crossfade** (the original method): the previous sector's
+    /// last 2 groups are crossfaded with the next sector's first 2 groups,
+    /// so the seam keeps continuous energy. The 2 overlapping groups are
+    /// *dropped*, so playback runs ~12% fast compared with the game.
+    Overlap,
+    /// **LPC fill**: an LPC-extrapolated fill (forward from the previous
+    /// tail, backward from the next head, crossfaded) is *inserted* for the
+    /// 2 missing groups and the decoder state is reset per sector. The
+    /// original timeline/tempo is preserved, but the fill decays, which is
+    /// audible as a small dip ~10 times per second.
+    LpcFill,
+}
+
+impl Default for BridgeMode {
+    /// Overlap crossfade: it sounds the best of the three (continuous
+    /// energy), even though it runs the timeline ~12% fast.
+    fn default() -> Self {
+        BridgeMode::Overlap
+    }
+}
+
+impl BridgeMode {
+    /// Short label for the GUI / CLI.
+    pub fn label(self) -> &'static str {
+        match self {
+            BridgeMode::Off => "Off",
+            BridgeMode::Overlap => "Overlap (crossfade)",
+            BridgeMode::LpcFill => "LPC fill",
+        }
+    }
+
+    /// One-line explanation of the mode's trade-off.
+    pub fn description(self) -> &'static str {
+        match self {
+            BridgeMode::Off => "Raw sectors, audible click at every seam.",
+            BridgeMode::Overlap => "Crossfades the seam (sounds smooth, ~12% fast).",
+            BridgeMode::LpcFill => "Inserts an LPC fill (true tempo, small dip).",
+        }
+    }
+}
 /// Sector layout: 2,048-byte sectors, 16 groups (GTA2 PS1 XA files).
 pub const SECTOR_BYTES_2048: usize = 2048;
 /// Groups per sector for the 2,048-byte layout.
@@ -125,11 +177,10 @@ pub struct XaFile {
     pub sector_bytes: usize,
     /// Sound groups per sector (16 or 18).
     pub groups_per_sector: usize,
-    /// Whether to bridge sector seams: insert LPC-extrapolated fill for the
-    /// missing groups and reset the decoder state per sector. Only
-    /// meaningful for the 2,048-byte layout (2 missing groups per sector);
-    /// full 2,304-byte sectors need no bridge. Can be toggled in the GUI.
-    pub bridge_gaps: bool,
+    /// How to handle the sector seams (2 missing groups each) — see
+    /// [`BridgeMode`]. The 2,304-byte layout is gap-free and always
+    /// behaves like [`BridgeMode::Off`]. Can be changed in the GUI.
+    pub bridge_mode: BridgeMode,
     /// Detected layout per stream (see [`StreamMode`]).
     pub stream_modes: Vec<StreamMode>,
 }
@@ -157,7 +208,7 @@ impl XaFile {
         let usable_len = groups * GROUP_BYTES;
         let mut data = raw;
         data.truncate(usable_len);
-        let (sector_bytes, groups_per_sector, period, bridge_gaps) = choose_layout(&data);
+        let (sector_bytes, groups_per_sector, period, needs_bridge) = choose_layout(&data);
         let sectors = data.len() / sector_bytes;
         let leftover_groups = (data.len() % sector_bytes) / GROUP_BYTES;
         let mut xa = XaFile {
@@ -169,7 +220,13 @@ impl XaFile {
             sample_rate: XA_SAMPLE_RATE,
             sector_bytes,
             groups_per_sector,
-            bridge_gaps,
+            // The 2,048-byte layout is missing 2 groups per sector, so it
+            // needs seam handling; the 2,304-byte layout is gap-free.
+            bridge_mode: if needs_bridge {
+                BridgeMode::default()
+            } else {
+                BridgeMode::Off
+            },
             stream_modes: Vec::new(),
         };
         xa.stream_modes = (0..xa.channel_count())
@@ -192,20 +249,26 @@ impl XaFile {
         (channel..self.sectors).step_by(period).count()
     }
 
-    /// Fill frames inserted per sector when bridging (0 when off).
-    fn seam_fill_frames(&self) -> usize {
-        if self.bridge_gaps && self.sector_bytes == SECTOR_BYTES_2048 {
-            GAP_FRAMES_2048
-        } else {
-            0
-        }
-    }
-
-    /// Stereo frames in stream `channel`, including inserted seam fills
-    /// (bridging preserves the original 18-groups-per-sector timeline).
+    /// Stereo frames in stream `channel`, exactly as [`decode_channel`]
+    /// produces them for the current [`BridgeMode`]:
+    ///
+    /// * `Off` — 16 groups per sector (raw sectors).
+    /// * `Overlap` — 16 groups per sector as well: the crossfaded head of
+    ///   the next sector replaces its own 2 missing groups, so the output
+    ///   runs ~12% fast compared with the original 18-group timeline.
+    /// * `LpcFill` — 18 groups per sector (the 2 missing groups are
+    ///   inserted), i.e. the original timeline.
     pub fn channel_frames(&self, channel: usize) -> usize {
-        let per_sector = self.groups_per_sector * FRAMES_PER_GROUP + self.seam_fill_frames();
-        self.sectors_for_channel(channel) * per_sector
+        let sectors = self.sectors_for_channel(channel);
+        let fps = self.groups_per_sector * FRAMES_PER_GROUP;
+        if self.sector_bytes != SECTOR_BYTES_2048 {
+            // Gap-free layout: every mode is the same.
+            return sectors * fps;
+        }
+        match self.bridge_mode {
+            BridgeMode::Off | BridgeMode::Overlap => sectors * fps,
+            BridgeMode::LpcFill => sectors * (fps + GAP_FRAMES_2048),
+        }
     }
 
     /// Duration in seconds of stream `channel`.
@@ -348,9 +411,16 @@ impl XaFile {
     }
 
     /// Decode stream `channel` in full. Returns interleaved stereo i16
-    /// samples (L, R, L, R, …) at [`self.sample_rate`]. With `bridge_gaps`
-    /// set, each sector seam gets an inserted LPC fill (preserving the
-    /// original timeline) and the decoder state resets per sector.
+    /// samples (L, R, L, R, …) at [`self.sample_rate`]. The sector seams
+    /// are handled according to [`self.bridge_mode`]:
+    ///
+    /// * [`BridgeMode::Off`] — sectors are concatenated as decoded.
+    /// * [`BridgeMode::Overlap`] — the previous sector's last 2 groups are
+    ///   crossfaded with the next sector's first 2 groups (continuous
+    ///   energy, ~12% fast timeline).
+    /// * [`BridgeMode::LpcFill`] — an LPC-extrapolated fill is inserted for
+    ///   the 2 missing groups and the decoder state is reset per sector
+    ///   (original timeline).
     pub fn decode_channel(&self, channel: usize) -> Result<Vec<i16>> {
         let period = self.period.max(1);
         if channel >= period {
@@ -363,18 +433,25 @@ impl XaFile {
         }
 
         let gps = self.groups_per_sector;
-        let bridge = self.bridge_gaps && self.sector_bytes == SECTOR_BYTES_2048;
-        let gap_frames = if bridge { GAP_FRAMES_2048 } else { 0 };
+        // Only the 2,048-byte layout is missing groups at the seams.
+        let gapped = self.sector_bytes == SECTOR_BYTES_2048;
+        let mode = if gapped {
+            self.bridge_mode
+        } else {
+            BridgeMode::Off
+        };
+        let gap_frames = if gapped { GAP_FRAMES_2048 } else { 0 };
 
         // Per-CHANNEL predictor state [old, older]; 0=left, 1=right.
         let mut states = [[0i32; 2]; 2];
         let mut out: Vec<i16> = Vec::with_capacity(self.channel_frames(channel) * 2);
+        let mut prev_sector: Option<Vec<i16>> = None;
         let mut prev_tail: Option<Vec<i16>> = None;
 
         let mut k = 0usize;
         while k * period + channel < self.sectors {
             let s = channel + k * period;
-            if bridge {
+            if mode == BridgeMode::LpcFill {
                 // The 2 groups missing before this sector make the carried
                 // predictor state stale (measured ~7 dB worse than a reset
                 // for the first groups after the seam) — start each sector
@@ -383,20 +460,48 @@ impl XaFile {
             }
             let sector = self.decode_sector(s, gps, &mut states);
 
-            if bridge && gap_frames > 0 && k > 0 {
-                // Insert a fill for the 2 missing groups between the
-                // previous sector's content and this one (keeps the
-                // original timeline/tempo instead of overlapping).
-                let head_end = (gap_frames * 2).min(sector.len());
-                let head: Vec<i16> = sector[..head_end].to_vec();
-                out.extend(gap_fill(prev_tail.as_deref(), Some(&head), gap_frames, 2));
+            match mode {
+                BridgeMode::Off => out.extend_from_slice(&sector),
+                BridgeMode::Overlap => {
+                    if k > 0 && gap_frames > 0 {
+                        // Crossfade the previous sector's tail with this
+                        // sector's head: the 2 groups overlap, so the
+                        // timeline is ~12% shorter than the original.
+                        let prev = prev_sector.as_ref().expect("previous sector exists");
+                        let w = gap_frames.min(gps * FRAMES_PER_GROUP);
+                        let prev_tail_start = prev.len() - w * 2;
+                        for j in 0..w {
+                            let t = j as f32 / (w - 1).max(1) as f32;
+                            for ch in 0..2 {
+                                let a = prev[prev_tail_start + j * 2 + ch] as f32;
+                                let b = sector[j * 2 + ch] as f32;
+                                let v = (a * (1.0 - t) + b * t).round().clamp(-32768.0, 32767.0);
+                                out.push(v as i16);
+                            }
+                        }
+                        out.extend_from_slice(&sector[w * 2..]);
+                    } else {
+                        out.extend_from_slice(&sector);
+                    }
+                }
+                BridgeMode::LpcFill => {
+                    if gap_frames > 0 && k > 0 {
+                        // Insert a fill for the 2 missing groups between the
+                        // previous sector's content and this one (keeps the
+                        // original timeline/tempo instead of overlapping).
+                        let head_end = (gap_frames * 2).min(sector.len());
+                        let head: Vec<i16> = sector[..head_end].to_vec();
+                        out.extend(gap_fill(prev_tail.as_deref(), Some(&head), gap_frames, 2));
+                    }
+                    out.extend_from_slice(&sector);
+                }
             }
-            out.extend_from_slice(&sector);
             let keep = (gap_frames * 2).min(sector.len());
             prev_tail = Some(sector[sector.len() - keep..].to_vec());
+            prev_sector = Some(sector);
             k += 1;
         }
-        if bridge && gap_frames > 0 {
+        if mode == BridgeMode::LpcFill && gap_frames > 0 {
             // Trailing fill for the last sector's missing groups (forward
             // decay only — no next head to extrapolate backward from).
             out.extend(gap_fill(prev_tail.as_deref(), None, gap_frames, 2));
@@ -866,8 +971,15 @@ mod tests {
     /// `shift` (0..12); filter=0; per-unit header byte `4+u`. Filter-0 +
     /// known shift lets us predict output exactly.
     fn synth_group(shift: u8, nibble_val: i32) -> [u8; GROUP_BYTES] {
+        synth_group_filter(shift, nibble_val, 0)
+    }
+
+    /// Like [`synth_group`], but with an explicit filter (0..3). Filter 1+
+    /// makes the predictor history matter, so a carried vs. reset decoder
+    /// state produces different samples.
+    fn synth_group_filter(shift: u8, nibble_val: i32, filter: u8) -> [u8; GROUP_BYTES] {
         let mut g = [0u8; GROUP_BYTES];
-        let hb = shift & 0x0F; // filter=0
+        let hb = ((filter & 0x03) << 4) | (shift & 0x0F);
         for u in 0..UNITS_PER_GROUP {
             g[4 + u] = hb;
         }
@@ -998,13 +1110,101 @@ mod tests {
         let mut xa = XaFile::from_bytes(PathBuf::from("x.xa"), stream).unwrap();
         xa.period = period;
         assert_eq!(xa.sectors_for_channel(0), 10);
-        assert_eq!(
-            xa.channel_frames(0),
-            10 * (GROUPS_PER_SECTOR_2048 * FRAMES_PER_GROUP + GAP_FRAMES_2048)
+        let fps = GROUPS_PER_SECTOR_2048 * FRAMES_PER_GROUP;
+
+        // The default is the overlap crossfade: 16 groups per sector, i.e.
+        // ~12% faster than the original 18-group timeline.
+        assert_eq!(xa.bridge_mode, BridgeMode::Overlap);
+        assert_eq!(xa.channel_frames(0), 10 * fps);
+
+        // Every mode advertises exactly what it decodes.
+        for (mode, frames) in [
+            (BridgeMode::Off, 10 * fps),
+            (BridgeMode::Overlap, 10 * fps),
+            (BridgeMode::LpcFill, 10 * (fps + GAP_FRAMES_2048)),
+        ] {
+            xa.bridge_mode = mode;
+            assert_eq!(xa.channel_frames(0), frames, "frames for {mode:?}");
+            let expect = frames as f64 / XA_SAMPLE_RATE as f64;
+            assert!((xa.channel_duration_secs(0) - expect).abs() < 1e-9);
+            let decoded = xa.decode_channel(0).unwrap();
+            assert_eq!(decoded.len() / 2, frames, "decoded frames for {mode:?}");
+        }
+    }
+
+    #[test]
+    fn overlap_mode_crossfades_the_seam() {
+        // Two sectors, both in stream 0 (period 1). Sector 0 uses shift=4
+        // (output 256), sector 1 uses shift=5 (output 128). Overlap mode
+        // crossfades the previous sector's tail into the next sector's
+        // head, so the seam is smooth; the output keeps 16 groups per
+        // sector (~12% fast compared with the original 18).
+        let mut stream = Vec::new();
+        for _ in 0..GROUPS_PER_SECTOR_2048 {
+            stream.extend_from_slice(&synth_group(4, 1));
+        }
+        for _ in 0..GROUPS_PER_SECTOR_2048 {
+            stream.extend_from_slice(&synth_group(5, 1));
+        }
+        let mut xa = XaFile::from_bytes(PathBuf::from("x.xa"), stream).unwrap();
+        xa.period = 1;
+        xa.bridge_mode = BridgeMode::Overlap;
+        let out = xa.decode_channel(0).unwrap();
+        let fps = GROUPS_PER_SECTOR_2048 * FRAMES_PER_GROUP; // 1792
+        let w = GAP_FRAMES_2048; // 224
+        assert_eq!(out.len(), 2 * fps * 2);
+        assert_eq!(xa.channel_frames(0), 2 * fps);
+        // Sector 0 body is constant 256.
+        assert!(out[..fps * 2].iter().all(|&v| v == 256));
+        // The seam ramps from the previous level to the next one.
+        let f0 = out[fps * 2] as i32;
+        let f_mid = out[(fps + w / 2) * 2] as i32;
+        let f_last = out[(fps + w - 1) * 2] as i32;
+        assert!((256 - f0).abs() <= 2, "crossfade starts at 256, got {f0}");
+        assert!(
+            (128 - f_last).abs() <= 2,
+            "crossfade ends at 128, got {f_last}"
         );
-        let expect = (10 * (GROUPS_PER_SECTOR_2048 * FRAMES_PER_GROUP + GAP_FRAMES_2048)) as f64
-            / XA_SAMPLE_RATE as f64;
-        assert!((xa.channel_duration_secs(0) - expect).abs() < 1e-9);
+        assert!(
+            (192 - f_mid).abs() <= 12,
+            "crossfade mid ≈ 192 (linear), got {f_mid}"
+        );
+        // Sector 1 body (after the crossfade) is constant 128.
+        assert!(out[(fps + w) * 2..].iter().all(|&v| v == 128));
+    }
+
+    #[test]
+    fn overlap_and_off_carry_the_decoder_state_across_sectors() {
+        // Filter 1 makes the predictor history matter: carrying the state
+        // across the seam (Overlap / Off) differs from resetting it
+        // (LpcFill).
+        let mut stream = Vec::new();
+        for _ in 0..GROUPS_PER_SECTOR_2048 {
+            stream.extend_from_slice(&synth_group_filter(4, 1, 1));
+        }
+        for _ in 0..GROUPS_PER_SECTOR_2048 {
+            stream.extend_from_slice(&synth_group_filter(5, 1, 1));
+        }
+        let mut xa = XaFile::from_bytes(PathBuf::from("x.xa"), stream).unwrap();
+        xa.period = 1;
+        let fps = GROUPS_PER_SECTOR_2048 * FRAMES_PER_GROUP;
+        let w = GAP_FRAMES_2048;
+
+        xa.bridge_mode = BridgeMode::Off;
+        let off = xa.decode_channel(0).unwrap();
+        xa.bridge_mode = BridgeMode::Overlap;
+        let overlap = xa.decode_channel(0).unwrap();
+        xa.bridge_mode = BridgeMode::LpcFill;
+        let lpc = xa.decode_channel(0).unwrap();
+
+        // The first sector is identical in every mode.
+        assert_eq!(&off[..fps * 2], &overlap[..fps * 2]);
+        assert_eq!(&off[..fps * 2], &lpc[..fps * 2]);
+        // The second sector differs: state carried vs. reset.
+        assert_ne!(
+            &off[fps * 2..fps * 2 + 200],
+            &lpc[(fps + w) * 2..(fps + w) * 2 + 200]
+        );
     }
 
     #[test]
@@ -1022,7 +1222,7 @@ mod tests {
         }
         let mut xa = XaFile::from_bytes(PathBuf::from("x.xa"), stream).unwrap();
         xa.period = 1;
-        xa.bridge_gaps = true;
+        xa.bridge_mode = BridgeMode::LpcFill;
         let out = xa.decode_channel(0).unwrap();
         let fps = GROUPS_PER_SECTOR_2048 * FRAMES_PER_GROUP; // 1792
         let w = GAP_FRAMES_2048; // 224
@@ -1055,10 +1255,11 @@ mod tests {
         }
         let mut xa = XaFile::from_bytes(PathBuf::from("x.xa"), stream).unwrap();
         xa.period = 1;
-        xa.bridge_gaps = false;
+        xa.bridge_mode = BridgeMode::Off;
         let out = xa.decode_channel(0).unwrap();
         let fps = GROUPS_PER_SECTOR_2048 * FRAMES_PER_GROUP;
         assert_eq!(out.len(), 2 * fps * 2);
+        assert_eq!(xa.channel_frames(0), 2 * fps);
         assert!(out[..fps * 2].iter().all(|&v| v == 256));
         assert!(out[fps * 2..].iter().all(|&v| v == 128));
     }
@@ -1255,26 +1456,16 @@ mod tests {
         assert_eq!(m5.len(), xa.program_frames(5));
 
         // L and R programs are independent smooth audio: high autocorr each,
-        // low cross-correlation over the *content* frames (the LPC seam
-        // fills decay toward the shared mean and may correlate; they are
-        // ~6-12 ms of low-level blur per sector, inaudible).
-        let block = GROUPS_PER_SECTOR_2048 * FRAMES_PER_GROUP + GAP_FRAMES_2048;
-        let content = GROUPS_PER_SECTOR_2048 * FRAMES_PER_GROUP;
-        let pick_content = |buf: &[i16]| -> Vec<f64> {
-            (0..content)
-                .map(|f| {
-                    let sector = f / content.max(1);
-                    let within = f % content.max(1);
-                    let idx = sector * block + within;
-                    buf.get(idx).copied().unwrap_or(0)
-                })
-                .map(|v| v as f64)
-                .collect()
-        };
+        // low cross-correlation. Measured on the raw decoded content (seam
+        // mode Off → no inserted fills), so the check is about the two
+        // programs themselves and not about the seam treatment.
+        let mut xa = xa;
+        xa.bridge_mode = BridgeMode::Off;
         let (m5, _) = xa.decode_program(5).unwrap();
         let (m6, _) = xa.decode_program(6).unwrap();
-        let lf = pick_content(&m5);
-        let rf = pick_content(&m6);
+        let content = GROUPS_PER_SECTOR_2048 * FRAMES_PER_GROUP;
+        let lf: Vec<f64> = m5.iter().take(content).map(|&v| v as f64).collect();
+        let rf: Vec<f64> = m6.iter().take(content).map(|&v| v as f64).collect();
         let l1 = autocorr1(&lf).unwrap();
         let r1 = autocorr1(&rf).unwrap();
         let lr = corr(&lf, &rf).unwrap();

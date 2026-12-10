@@ -63,7 +63,7 @@ enum Action {
     ExportXa(usize),
     ExportXaAll,
     SetXaProgram(usize),
-    SetXaBridge(bool),
+    SetXaBridge(crate::xa::BridgeMode),
     SetXaSampleRate(u32),
     SetAutoPlay(bool),
     SetLoopCurrent(bool),
@@ -750,9 +750,9 @@ impl SdtPlayerApp {
         }
 
         let looped = self.loop_current || self.loop_all;
-        // Pre-resample to the output device's rate with Lanczos so rodio's
-        // built-in linear converter (which dulls high frequencies) is
-        // bypassed entirely.
+        // Pre-resample to the output device's rate with the 32-tap
+        // Kaiser-windowed sinc so rodio's built-in linear converter (which
+        // dulls high frequencies) is bypassed entirely.
         let result = match &self.audio {
             Some(audio) => {
                 let out_rate = audio.output_rate();
@@ -763,7 +763,7 @@ impl SdtPlayerApp {
                 let resampled = if rate == out_rate {
                     pcm
                 } else {
-                    crate::audio::resample_lanczos(&pcm, 1, rate, out_rate)
+                    crate::audio::resample_sinc(&pcm, 1, rate, out_rate)
                 };
                 let shared: std::sync::Arc<[i16]> = resampled.into();
                 audio.play_i16_with_loop(shared, 1, out_rate, self.volume, looped)
@@ -840,9 +840,9 @@ impl SdtPlayerApp {
             }
         }
 
-        // Pre-resample to the output device's rate with Lanczos so rodio's
-        // built-in linear converter (which dulls high frequencies) is
-        // bypassed entirely.
+        // Pre-resample to the output device's rate with the 32-tap
+        // Kaiser-windowed sinc so rodio's built-in linear converter (which
+        // dulls high frequencies) is bypassed entirely.
         let play_rate = self
             .audio
             .as_ref()
@@ -851,7 +851,7 @@ impl SdtPlayerApp {
         let shared: std::sync::Arc<[i16]> = if rate == play_rate {
             samples.into()
         } else {
-            crate::audio::resample_lanczos(&samples, channels, rate, play_rate).into()
+            crate::audio::resample_sinc(&samples, channels, rate, play_rate).into()
         };
 
         let looped = self.loop_current || self.loop_all;
@@ -1014,9 +1014,9 @@ impl SdtPlayerApp {
             Action::ExportXa(program) => self.export_xa_program_dialog(program, self.export_format),
             Action::ExportXaAll => self.export_xa_all_dialog(),
             Action::SetXaProgram(program) => self.xa_program = program,
-            Action::SetXaBridge(enabled) => {
+            Action::SetXaBridge(mode) => {
                 if let Some(xa) = &mut self.xa {
-                    xa.bridge_gaps = enabled;
+                    xa.bridge_mode = mode;
                 }
             }
             Action::SetXaSampleRate(rate) => {
@@ -1584,19 +1584,28 @@ impl SdtPlayerApp {
 
         ui.add_space(8.0);
         if xa.sector_bytes == crate::xa::SECTOR_BYTES_2048 {
-            let mut bridge = xa.bridge_gaps;
-            if ui
-                .checkbox(&mut bridge, "Bridge sector gaps (LPC fill)")
-                .on_hover_text(
-                    "The last 2 groups of every sector are missing; fill each seam with LPC extrapolation and reset the decoder state per sector",
-                )
-                .changed()
-            {
-                actions.push(Action::SetXaBridge(bridge));
+            ui.label(egui::RichText::new("Sector seam handling").strong());
+            let mut mode = xa.bridge_mode;
+            egui::ComboBox::from_id_salt("xa_bridge_mode")
+                .selected_text(mode.label())
+                .show_ui(ui, |ui| {
+                    for candidate in [
+                        crate::xa::BridgeMode::Off,
+                        crate::xa::BridgeMode::Overlap,
+                        crate::xa::BridgeMode::LpcFill,
+                    ] {
+                        ui.selectable_value(&mut mode, candidate, candidate.label())
+                            .on_hover_text(candidate.description());
+                    }
+                });
+            if mode != xa.bridge_mode {
+                actions.push(Action::SetXaBridge(mode));
             }
+            ui.label(egui::RichText::new(mode.description()).small().weak());
             ui.label(
                 egui::RichText::new(
-                    "Sector seams are non-contiguous; the fill masks the ~6-12 ms hole (unrecoverable).",
+                    "The last 2 groups of every sector are missing (unrecoverable); \
+                     Overlap sounds smooth but runs ~12% fast, LPC fill keeps the true tempo.",
                 )
                 .small()
                 .weak(),
@@ -2044,7 +2053,7 @@ impl eframe::App for SdtPlayerApp {
 }
 
 /// Render XA stream `channel` to stereo WAV at `rate_out` Hz
-/// (windowed-sinc / Lanczos-3 resampling).
+/// (32-tap Kaiser-windowed sinc resampling).
 pub fn render_xa_wav(
     xa: &XaFile,
     program: usize,
@@ -2055,7 +2064,7 @@ pub fn render_xa_wav(
         return Err("output sample rate is 0".into());
     }
     let (samples, channels) = xa.decode_program(program).map_err(|e| e.to_string())?;
-    let resampled = crate::audio::resample_lanczos(&samples, channels, xa.sample_rate, rate_out);
+    let resampled = crate::audio::resample_sinc(&samples, channels, xa.sample_rate, rate_out);
     if let Some(parent) = out.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }

@@ -54,7 +54,20 @@ fn main() -> eframe::Result {
             .get(i + 4)
             .and_then(|s| s.parse::<u32>().ok())
             .unwrap_or(44_100);
-        return cli_render_xa(Path::new(path), channel, Path::new(out), rate_out);
+        // Optional 5th argument: seam mode (off | overlap | lpc).
+        let mode = match args.get(i + 5).map(|s| s.to_ascii_lowercase()) {
+            None => None,
+            Some(ref s) if s == "off" => Some(xa::BridgeMode::Off),
+            Some(ref s) if s == "overlap" || s == "a" => Some(xa::BridgeMode::Overlap),
+            Some(ref s) if s == "lpc" || s == "lpcfill" || s == "b" => {
+                Some(xa::BridgeMode::LpcFill)
+            }
+            Some(ref s) => {
+                eprintln!("error: unknown seam mode {s:?} (off | overlap | lpc)");
+                std::process::exit(2);
+            }
+        };
+        return cli_render_xa(Path::new(path), channel, Path::new(out), rate_out, mode);
     }
 
     if let Some(i) = args.iter().position(|a| a == "--render-wav") {
@@ -90,8 +103,9 @@ fn print_help() {
            sdt-player --list FILE.sdt               List samples and exit\n\
            sdt-player --render-wav FILE.sdt ID OUT.wav\n\
                                                     Render sample ID to WAV and exit\n\
-           sdt-player --render-xa FILE.XA CHANNEL OUT.wav\n\
-                                                    Render XA stream CHANNEL to stereo WAV (44.1 kHz)\n\
+           sdt-player --render-xa FILE.XA CHANNEL OUT.wav [RATE] [MODE]\n\
+                                                    Render XA stream CHANNEL to WAV\n\
+                                                     (RATE defaults to 44100; MODE: off|overlap|lpc)\n\
            sdt-player --scan DIR                    Show SDT files + accompanying RAW check\n\
            sdt-player --version                     Print version\n\
            sdt-player --help                        Show this help\n\n\
@@ -190,7 +204,13 @@ fn truncate(s: &str, max: usize) -> String {
     }
 }
 
-fn cli_render_xa(path: &Path, channel: &str, out: &Path, rate_out: u32) -> eframe::Result {
+fn cli_render_xa(
+    path: &Path,
+    channel: &str,
+    out: &Path,
+    rate_out: u32,
+    mode: Option<xa::BridgeMode>,
+) -> eframe::Result {
     let ch: usize = match channel.parse() {
         Ok(v) => v,
         Err(_) => {
@@ -199,14 +219,17 @@ fn cli_render_xa(path: &Path, channel: &str, out: &Path, rate_out: u32) -> efram
         }
     };
     let result = (|| -> Result<(), String> {
-        let xa = crate::xa::XaFile::open(path).map_err(|e| e.to_string())?;
+        let mut xa = crate::xa::XaFile::open(path).map_err(|e| e.to_string())?;
+        if let Some(m) = mode {
+            xa.bridge_mode = m;
+        }
         let count = xa.channel_count();
         if ch >= count {
             return Err(format!("XA stream {ch} out of range ({count} streams)"));
         }
         app::render_xa_wav(&xa, ch, out, rate_out)?;
         println!(
-            "rendered XA stream {ch}/{count} -> {} (stereo, {} Hz, {:.1}s source @ {} Hz; {} total streams; period {}; {}-byte sectors, {} groups/sector; bridge_gaps={}; file {})",
+            "rendered XA stream {ch}/{count} -> {} ({} Hz, {:.1}s source @ {} Hz; {} total streams; period {}; {}-byte sectors, {} groups/sector; seam mode: {}; file {})",
             out.display(),
             rate_out,
             xa.channel_duration_secs(ch),
@@ -215,7 +238,7 @@ fn cli_render_xa(path: &Path, channel: &str, out: &Path, rate_out: u32) -> efram
             xa.period,
             xa.sector_bytes,
             xa.groups_per_sector,
-            xa.bridge_gaps,
+            xa.bridge_mode.label(),
             path.display()
         );
         Ok(())

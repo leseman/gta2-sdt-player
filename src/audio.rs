@@ -232,9 +232,136 @@ pub fn write_wav_i16(
     std::fs::write(path, out)
 }
 
+/// High-quality resample of interleaved i16 audio with `channels`
+/// (1 = mono, 2 = stereo) from `rate_in` to `rate_out`.
+///
+/// Windowed-sinc interpolation with a **Kaiser window** (β = 8, ≈ 80 dB
+/// stopband) and **32 taps** per phase. The cutoff sits at 0.47 of the
+/// *input* rate (just under the input Nyquist), so the images of the
+/// source spectrum around the input sampling rate are suppressed by
+/// ~85 dBc — a short Lanczos-3 kernel leaves them at only ~10 dBc, which
+/// is audible as a harsh echo of the top octave.
+///
+/// The kernel is evaluated polyphase: one weight set per distinct
+/// fractional input position (`rate_out / gcd(rate_in, rate_out)` phases,
+/// e.g. 7 for 18.9 → 44.1 kHz), each normalised to unity gain.
+pub fn resample_sinc(samples: &[i16], channels: u16, rate_in: u32, rate_out: u32) -> Vec<i16> {
+    let ch = channels.max(1) as usize;
+    if samples.len() < ch * 2 || rate_in == 0 || rate_out == 0 || rate_in == rate_out {
+        return samples.to_vec();
+    }
+    let ri = rate_in as i64;
+    let ro = rate_out as i64;
+    let (table, phases) = sinc_table(ri, ro);
+
+    let in_frames = samples.len() / ch;
+    let out_frames = in_frames as u64 * rate_out as u64 / rate_in as u64;
+    let mut out = Vec::with_capacity(out_frames as usize * ch);
+    let last = (in_frames - 1) as i64;
+
+    for i in 0..out_frames as i64 {
+        // Exact input position of this output frame: i * ri / ro.
+        let num = i * ri;
+        let k = num / ro;
+        let phase = ((num % ro) as usize * phases) / ro as usize;
+        let weights = &table[phase];
+        for c in 0..ch {
+            let mut acc = 0.0f64;
+            for (t, &w) in weights.iter().enumerate() {
+                // Tap t covers input frame (k + t - half + 1).
+                let frame = (k + t as i64 - SINC_TAPS as i64 / 2 + 1).clamp(0, last);
+                acc += samples[frame as usize * ch + c] as f64 * w;
+            }
+            out.push(acc.round().clamp(-32768.0, 32767.0) as i16);
+        }
+    }
+    out
+}
+
+/// Taps per phase of the windowed-sinc kernel.
+const SINC_TAPS: usize = 32;
+/// Kaiser window β (≈ 80 dB stopband attenuation).
+const SINC_BETA: f64 = 8.0;
+/// Cutoff of the interpolation filter, as a fraction of the *input* rate
+/// (0.5 = the input Nyquist; 0.47 leaves a little margin).
+const SINC_CUTOFF: f64 = 0.47;
+
+/// Modified Bessel function of the first kind, order 0.
+fn bessel_i0(x: f64) -> f64 {
+    let (mut sum, mut term) = (1.0f64, 1.0f64);
+    let q = x * x / 4.0;
+    for k in 1..60 {
+        term *= q / (k * k) as f64;
+        sum += term;
+        if term < 1e-14 * sum {
+            break;
+        }
+    }
+    sum
+}
+
+/// Build the polyphase weight table: `phases` sets of [`SINC_TAPS`]
+/// weights, each normalised to unity gain.
+fn sinc_table(rate_in: i64, rate_out: i64) -> (Vec<[f64; SINC_TAPS]>, usize) {
+    let g = gcd(rate_in, rate_out);
+    let phases = (rate_out / g) as usize;
+    // Never let the cutoff exceed the output Nyquist (would alias when
+    // downsampling).
+    let cutoff = SINC_CUTOFF.min(0.49 * rate_out as f64 / rate_in as f64);
+    let i0b = bessel_i0(SINC_BETA);
+    let half = SINC_TAPS / 2;
+
+    let mut table = Vec::with_capacity(phases);
+    for p in 0..phases {
+        // Fractional input position of this phase.
+        let frac = p as f64 / phases as f64;
+        let mut weights = [0.0f64; SINC_TAPS];
+        let mut sum = 0.0f64;
+        for (t, w) in weights.iter_mut().enumerate() {
+            // Tap t covers input sample (base + t - half + 1); the distance
+            // to the output position is (t - half + 1) - frac.
+            let d = (t as i64 + 1 - half as i64) as f64 - frac;
+            let x = d / half as f64;
+            let window = if x.abs() >= 1.0 {
+                0.0
+            } else {
+                bessel_i0(SINC_BETA * (1.0 - x * x).max(0.0).sqrt()) / i0b
+            };
+            let sinc = if d.abs() < 1e-12 {
+                1.0
+            } else {
+                let px = std::f64::consts::PI * 2.0 * cutoff * d;
+                px.sin() / px
+            };
+            *w = window * sinc;
+            sum += *w;
+        }
+        if sum.abs() > 1e-12 {
+            for w in weights.iter_mut() {
+                *w /= sum;
+            }
+        }
+        table.push(weights);
+    }
+    (table, phases)
+}
+
+/// Greatest common divisor (Euclid).
+fn gcd(mut a: i64, mut b: i64) -> i64 {
+    while b != 0 {
+        let t = a % b;
+        a = b;
+        b = t;
+    }
+    a.abs().max(1)
+}
+
 /// High-quality windowed-sinc (**Lanczos-3**) resample of interleaved i16
 /// audio with `channels` (1 = mono, 2 = stereo) from `rate_in` to
 /// `rate_out`.
+///
+/// Kept for comparison/testing; [`resample_sinc`] is the production path.
+#[allow(dead_code)]
 pub fn resample_lanczos(samples: &[i16], channels: u16, rate_in: u32, rate_out: u32) -> Vec<i16> {
     let channels = channels.max(1) as usize;
     if samples.len() < channels * 2 || rate_in == 0 || rate_out == 0 || rate_in == rate_out {
@@ -553,6 +680,83 @@ mod loop_device_tests {
         std::thread::sleep(Duration::from_millis(50));
         println!("after stop len check finished={}", audio.finished());
         assert!(audio.finished());
+    }
+
+    /// Amplitude of `freq` in `samples` (Goertzel).
+    fn goertzel(samples: &[f64], rate: u32, freq: f64) -> f64 {
+        let n = samples.len() as f64;
+        let w = 2.0 * std::f64::consts::PI * freq / rate as f64;
+        let coeff = 2.0 * w.cos();
+        let (mut s1, mut s2) = (0.0f64, 0.0f64);
+        for &x in samples {
+            let s0 = x + coeff * s1 - s2;
+            s2 = s1;
+            s1 = s0;
+        }
+        (s1 * s1 + s2 * s2 - coeff * s1 * s2).sqrt() / n * 2.0
+    }
+
+    /// 1 second of a sine at `freq`, as i16.
+    fn sine_i16(rate: u32, freq: f64, amp: f64) -> Vec<i16> {
+        (0..rate as usize)
+            .map(|i| {
+                let v = amp * (2.0 * std::f64::consts::PI * freq * i as f64 / rate as f64).sin();
+                (v * 32767.0).round() as i16
+            })
+            .collect()
+    }
+
+    #[test]
+    fn resample_sinc_suppresses_the_image_and_keeps_the_passband() {
+        // 8 kHz tone at 18.9 kHz → 44.1 kHz. The reconstruction filter's
+        // stopband must suppress the image of the source spectrum around
+        // the input sampling rate (18.9 - 8 = 10.9 kHz, inside the output
+        // band) to well below the tone, and the passband must stay flat.
+        let rate_in = 18900u32;
+        let rate_out = 44100u32;
+        let freq = 8000.0f64;
+        let input = sine_i16(rate_in, freq, 0.5);
+        let out = resample_sinc(&input, 1, rate_in, rate_out);
+        assert_eq!(out.len(), rate_out as usize);
+        let outf: Vec<f64> = out.iter().map(|&v| v as f64 / 32768.0).collect();
+        let fund = goertzel(&outf, rate_out, freq);
+        let image = goertzel(&outf, rate_out, rate_in as f64 - freq);
+        let dbc = 20.0 * (image / fund).log10();
+        assert!(dbc < -60.0, "image at 10.9 kHz is {dbc:.1} dBc");
+        // Passband: the 8 kHz tone must not be dulled (Lanczos-3 loses
+        // ~2.4 dB here, linear interpolation much more).
+        let level_db = 20.0 * (fund / 0.5).log10();
+        assert!(
+            level_db > -1.0 && level_db < 0.2,
+            "8 kHz level is {level_db:.2} dB"
+        );
+    }
+
+    #[test]
+    fn resample_sinc_beats_lanczos_on_image_suppression() {
+        let rate_in = 18900u32;
+        let rate_out = 44100u32;
+        let freq = 8000.0f64;
+        let input = sine_i16(rate_in, freq, 0.5);
+        let image_db = |out: &[i16]| -> f64 {
+            let outf: Vec<f64> = out.iter().map(|&v| v as f64 / 32768.0).collect();
+            let fund = goertzel(&outf, rate_out, freq);
+            let image = goertzel(&outf, rate_out, rate_in as f64 - freq);
+            20.0 * (image / fund).log10()
+        };
+        let sinc = image_db(&resample_sinc(&input, 1, rate_in, rate_out));
+        let lanczos = image_db(&resample_lanczos(&input, 1, rate_in, rate_out));
+        assert!(
+            sinc < lanczos - 40.0,
+            "sinc image {sinc:.1} dBc vs lanczos {lanczos:.1} dBc"
+        );
+    }
+
+    #[test]
+    fn resample_sinc_passthrough_when_rate_equal() {
+        let samples: Vec<i16> = (0..1000).collect();
+        let out = resample_sinc(&samples, 2, 18900, 18900);
+        assert_eq!(out, samples);
     }
 
     #[test]

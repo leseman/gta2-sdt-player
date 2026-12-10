@@ -156,8 +156,8 @@ offset, play; filter + navigation + details pane + transport work the
 same); press a row's **▶** or **Play**. In the bottom **Export** pane,
 pick **WAV / MP3** + which stream in the list, then
 **Export selected…** (one stream) or **Export all…** (every stream to
-a folder); output stereo at 44.1 kHz; naming `{stem}_xa_stream{N}.{wav|mp3}`. **Bridge sector gaps
-(crossfade)** in the details pane (when applicable). **Play / Pause /
+a folder); output stereo at 44.1 kHz; naming `{stem}_xa_stream{N}.{wav|mp3}`. **Sector seam handling**
+(Overlap / LPC fill / Off) in the details pane (when applicable). **Play / Pause /
 Stop**, volume, **Loop current / Loop all**, progress, Prev / Next, and
 keyboard arrows work as for samples.
 
@@ -216,27 +216,41 @@ are unaffected. FRONTEND.XA (4 streams) has no dual-mono streams.
   2,048/16; streams 0–2 verified valid stereo; stream 3 uncertain; rate
   not recoverable from the file alone; test renders at 18.9k / 37.8k
   were produced. 
-* **Sector-gap bridging:** because 2 groups (~12 ms at 18.9 kHz) are
-  missing per sector, sector seams within a stream are non-contiguous
-  and the decoder state carried across a seam is stale. The player
-  **inserts LPC-extrapolated fill** per seam (forward from the previous
-  tail, backward from the next head, crossfaded — measured less
-  disturbing than mixing the unrelated neighbors, which scores worse
-  than silence) **and resets the decoder state per sector** (~7 dB
-  better than carrying stale state). Inserting (not overlapping)
-  preserves the original 18-groups-per-sector timeline/tempo. Toggle
-  **Bridge sector gaps (LPC fill)**. With full 2,304-byte sectors no
-  bridge is needed and state carries continuously.
+* **Sector seams:** because 2 groups (~12 ms at 18.9 kHz) are missing per
+  sector, sector seams within a stream are non-contiguous. The details
+  pane offers three **seam modes**:
+  * **Overlap (crossfade)** *(default)* — the previous sector's tail is
+    crossfaded into the next sector's head and the decoder state carries
+    across the seam. Sounds the smoothest (continuous energy), but the
+    2 missing groups stay missing, so the stream is **~12% faster** than
+    in the game (640 s vs. the original 720 s for `WIL.XA`).
+  * **LPC fill** — an LPC-extrapolated fill (forward from the previous
+    tail, backward from the next head, crossfaded) is *inserted* for the
+    2 missing groups and the decoder state is reset per sector (~7 dB
+    better than carrying stale state). Keeps the **original tempo**
+    (720 s), but the decaying fill is audible as a small dip ~10 times
+    per second.
+  * **Off** — raw sectors, decoder state carried; the seam stays an
+    audible click.
+
+  With full 2,304-byte sectors there is no gap and every mode behaves
+  the same (state carries continuously).
 * Rendering `render-xa` outputs stereo (mono for dual-mono programs).
-  Playback + export are resampled with **windowed-sinc (Lanczos-3)** —
-  playback targets the **output device's actual rate** (queried via
-  cpal), so rodio's built-in **linear** rate converter is bypassed
-  entirely; export targets 44,100 Hz (some players refuse 18,900 Hz
-  WAV; a native-rate render is possible via `render-xa … RATE`).
-  Note the material's own bandwidth is limited to half the XA sample
-  rate (9.45 kHz at 18.9 kHz), so it will not sound as bright as
-  full-rate audio. Sample-bank playback (SDT/RAW, PS1 SPU-ADPCM) is
-  also pre-resampled to the device rate the same way.
+  Playback + export are resampled with a **32-tap Kaiser-windowed sinc**
+  (β = 8, cutoff 0.47 of the source rate, polyphase, unity-gain
+  weights) — playback targets the **output device's actual rate**
+  (queried via cpal), so rodio's built-in **linear** rate converter is
+  bypassed entirely; export targets 44,100 Hz (some players refuse
+  18,900 Hz WAV; a native-rate render is possible via
+  `render-xa … RATE`). The long kernel keeps the passband flat to
+  ~8.9 kHz and suppresses the images of the source spectrum around the
+  source sampling rate to **≈ -86 dBc**; a short Lanczos-3 kernel
+  leaves them at only ≈ -10 dBc (an audible harsh echo of the top
+  octave) and dulls 8 kHz by ~2.4 dB. Note the material's own bandwidth
+  is limited to half the XA sample rate (9.45 kHz at 18.9 kHz), so it
+  will not sound as bright as full-rate audio. Sample-bank playback
+  (SDT/RAW, PS1 SPU-ADPCM) is also pre-resampled to the device rate the
+  same way.
 
 ## Player
 
@@ -327,9 +341,11 @@ sdt-player [FILE.sdt]                    open GUI, optionally pre-loading
 sdt-player --list FILE.sdt               list samples and exit
 sdt-player --render-wav FILE.sdt ID OUT.wav
                                          render sample ID to WAV
-sdt-player --render-xa FILE.XA CHANNEL OUT.wav
-                                         render XA stream CHANNEL to stereo WAV
-                                         (44.1 kHz; PS1 CD-XA streams)
+sdt-player --render-xa FILE.XA CHANNEL OUT.wav [RATE] [MODE]
+                                         render XA stream CHANNEL to WAV
+                                         (RATE defaults to 44100; MODE:
+                                          off | overlap | lpc — sector seam
+                                          handling; PS1 CD-XA streams)
 sdt-player --scan DIR                    show SDT files + accompanying-RAW check
 sdt-player --version
 sdt-player --help

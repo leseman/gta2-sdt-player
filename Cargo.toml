@@ -1,6 +1,6 @@
 [package]
 name = "sdt-player"
-version = "1.1.4"
+version = "1.1.5"
 edition = "2021"
 description = "A small GUI player for GTA2-style SDT/RAW sound banks (FX banks: bil/ste/wil, fstyle, ...)"
 license = "MIT"
